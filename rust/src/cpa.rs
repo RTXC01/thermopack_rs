@@ -948,9 +948,19 @@ impl Cpa {
         let t = temperature;
         let v = v_molar;
         let inv_n = 1.0 / total;
-        let p_eval = RGAS * t / v - RGAS * t * h.f_v;
-        let p_v = -RGAS * t / (v * v) - RGAS * t * h.f_vv;
-        let p_t = p_eval / t - RGAS * t * h.f_tv;
+        let (p_eval, p_v, p_t) = if prepared
+            .cubic_state
+            .translation()
+            .is_some_and(|tr| tr.c.abs() > 0.1 * v)
+        {
+            let jet = prepared.pressure_and_derivatives_unit(v)?;
+            (jet.pressure, jet.dp_dv, jet.dp_dt)
+        } else {
+            let p_eval = RGAS * t / v - RGAS * t * h.f_v;
+            let p_v = -RGAS * t / (v * v) - RGAS * t * h.f_vv;
+            let p_t = p_eval / t - RGAS * t * h.f_tv;
+            (p_eval, p_v, p_t)
+        };
         let p_n: Vec<f64> = h
             .f_vn
             .iter()
@@ -1522,11 +1532,6 @@ impl<'a> PreparedCpa<'a> {
     }
 
     #[inline]
-    fn min_molar_volume(&self) -> f64 {
-        (self.eos_min_molar_volume() - self.cubic_state.volume_shift_c()).max(0.0)
-    }
-
-    #[inline]
     fn eos_molar_volume(&self, v_unit: f64) -> Result<f64> {
         let v_eos = v_unit + self.cubic_state.volume_shift_c();
         positive(v_eos, "EOS molar volume")?;
@@ -1685,16 +1690,14 @@ impl<'a> PreparedCpa<'a> {
         Ok((cubic.f, a_assoc, cubic.f + a_assoc))
     }
 
-    /// Exact analytical pressure and derivatives at density `rho` [mol / m^3].
-    pub fn pressure_and_derivatives(&self, rho: f64) -> Result<CpaPressureJet> {
-        positive(rho, "density")?;
-        let v_unit = 1.0 / rho;
+    /// Exact analytical pressure and derivatives at molar volume `v_unit` [m^3 / mol].
+    fn pressure_and_derivatives_unit(&self, v_unit: f64) -> Result<CpaPressureJet> {
+        positive(v_unit, "molar volume")?;
         let t = self.temperature;
         let rt = RGAS * t;
 
-        let (mut f, mut f_v, mut f_vv, mut f_tv) = self
-            .cubic_state
-            .residual_helmholtz_pressure_jet_unit(v_unit)?;
+        let (mut f, mut p, mut dp_dv, mut dp_dt) =
+            self.cubic_state.cubic_pressure_and_helmholtz_unit(v_unit)?;
 
         if self.model.assoc.has_sites() {
             let v_eos = self.eos_molar_volume(v_unit)?;
@@ -1706,18 +1709,15 @@ impl<'a> PreparedCpa<'a> {
                 v_eos,
                 &self.mole_fractions,
             )?;
-            f += assoc.f;
-            f_v += assoc.f_v;
-            f_vv += assoc.f_vv;
             let ct = self.cubic_state.translation().map_or(0.0, |tr| tr.ct);
-            f_tv += assoc.f_tv + assoc.f_vv * ct;
+            f += assoc.f;
+            p -= rt * assoc.f_v;
+            dp_dv -= rt * assoc.f_vv;
+            dp_dt -= RGAS * assoc.f_v + rt * (assoc.f_tv + assoc.f_vv * ct);
         }
 
-        let p = rho * rt - rt * f_v;
-        let z = p / (rho * rt);
-        let dp_dv = -rho * rho * rt - rt * f_vv;
-        let dp_drho = -dp_dv / (rho * rho);
-        let dp_dt = rho * RGAS - RGAS * f_v - rt * f_tv;
+        let z = p * v_unit / rt;
+        let dp_drho = -dp_dv * (v_unit * v_unit);
 
         Ok(CpaPressureJet {
             pressure: p,
@@ -1727,6 +1727,12 @@ impl<'a> PreparedCpa<'a> {
             dp_dv,
             dp_dt,
         })
+    }
+
+    /// Exact analytical pressure and derivatives at density `rho` [mol / m^3].
+    pub fn pressure_and_derivatives(&self, rho: f64) -> Result<CpaPressureJet> {
+        positive(rho, "density")?;
+        self.pressure_and_derivatives_unit(1.0 / rho)
     }
 
     /// Exact analytical fugacity coefficients `ln(phi_i)` at density `rho` [mol / m^3].
@@ -1768,11 +1774,21 @@ impl<'a> PreparedCpa<'a> {
         let rt = RGAS * t;
         let h = self.residual_helmholtz_tv_unit(v_unit)?;
 
-        let p = rho * rt - rt * h.f_v;
+        let (p, dp_dv, dp_dt) = if self
+            .cubic_state
+            .translation()
+            .is_some_and(|tr| tr.c.abs() > 0.1 * v_unit)
+        {
+            let jet = self.pressure_and_derivatives_unit(v_unit)?;
+            (jet.pressure, jet.dp_dv, jet.dp_dt)
+        } else {
+            let p = rho * rt - rt * h.f_v;
+            let dp_dv = -rho * rho * rt - rt * h.f_vv;
+            let dp_dt = rho * RGAS - RGAS * h.f_v - rt * h.f_tv;
+            (p, dp_dv, dp_dt)
+        };
         let z = p / (rho * rt);
-        let dp_dv = -rho * rho * rt - rt * h.f_vv;
         let dp_drho = -dp_dv / (rho * rho);
-        let dp_dt = rho * RGAS - RGAS * h.f_v - rt * h.f_tv;
 
         let u_res = -RGAS * t * t * h.f_t;
         let h_res = u_res + rt * (z - 1.0);
@@ -1831,46 +1847,65 @@ impl<'a> PreparedCpa<'a> {
 
     /// Single-phase volume root for a specified pressure and phase.
     ///
-    /// Considers only pressure-closing, mechanically stable roots (`dP/dV < 0`).
-    /// When only one stable root exists at `(T, P, x)` (for example, subcooled
-    /// liquid water at 280 K and 500 kPa), that sole root is returned for
-    /// `Phase::Liquid`, `Phase::Vapor`, and `Phase::MinimumGibbs`.
+    /// Considers only physically positive (`V > 0`, `V + C > V_eos_min`),
+    /// positive-pressure (`P > 0`), pressure-closing, mechanically stable
+    /// (`dP/dV < 0`) roots. When only one valid stable root exists at
+    /// `(T, P, x)` (for example, subcooled liquid water at 280 K and 500 kPa),
+    /// that sole root is returned for `Phase::Liquid`, `Phase::Vapor`, and
+    /// `Phase::MinimumGibbs`.
     pub fn volume(&self, pressure_target: f64, phase: Phase) -> Result<f64> {
         positive(pressure_target, "pressure target")?;
         let eos_min = self.eos_min_molar_volume();
         let c_shift = self.cubic_state.volume_shift_c();
-        let v_pole = self.min_molar_volume();
-        let v_min = (eos_min * (1.0 + 1.0e-7) - c_shift).max(eos_min * 1.0e-7);
+        let v_eos_pole = eos_min.max(c_shift);
+        let v_pole = (eos_min - c_shift).max(0.0);
+        // Active lower bound respecting both V_eos > eos_min and V > 0.
+        let v_min = (eos_min * (1.0 + 1.0e-12) - c_shift)
+            .max(16.0 * f64::EPSILON * v_eos_pole.max(1.0e-30));
 
+        // Shared validation rule applied on every volume exit: positive domain,
+        // positive evaluated pressure, mechanical stability, and conditioning-
+        // aware relative pressure closure (never exceeding 1e-6 relative error).
         let is_valid_root = |v: f64, jet: &CpaPressureJet| -> bool {
-            v.is_finite()
-                && v > v_pole
-                && jet.pressure.is_finite()
-                && jet.dp_dv.is_finite()
-                && jet.dp_dv < 0.0
-                && (jet.pressure - pressure_target).abs() <= 1.0e-7 * pressure_target + 1.0e-2
+            let v_eos = v + c_shift;
+            if !v.is_finite()
+                || v <= 0.0
+                || !v_eos.is_finite()
+                || v_eos <= eos_min
+                || !jet.pressure.is_finite()
+                || jet.pressure <= 0.0
+                || !jet.dp_dv.is_finite()
+                || jet.dp_dv >= 0.0
+            {
+                return false;
+            }
+            let v_scale = v.abs().max(v_eos.abs());
+            let cond_floor = 64.0 * f64::EPSILON * (jet.dp_dv.abs() * v_scale).max(pressure_target);
+            let accept_tol = (1.0e-7 * pressure_target)
+                .max(cond_floor)
+                .min(1.0e-6 * pressure_target);
+            (jet.pressure - pressure_target).abs() <= accept_tol
         };
 
         let solve_from = |mut v: f64, is_liquid: bool| -> Result<f64> {
-            let tol = 1.0e-12 * pressure_target + 1.0e-10;
-            let mut jet = self.pressure_and_derivatives(1.0 / v)?;
-            for _ in 0..100 {
+            let tight_tol = 1.0e-12 * pressure_target;
+            let mut jet = self.pressure_and_derivatives_unit(v)?;
+            let mut spinodal_bounces = 0usize;
+            for _ in 0..80 {
                 let diff = jet.pressure - pressure_target;
-                if diff.abs() <= tol && jet.dp_dv.is_finite() && jet.dp_dv < 0.0 {
+                if diff.abs() <= tight_tol && is_valid_root(v, &jet) {
                     return Ok(v);
                 }
                 if !jet.dp_dv.is_finite() || jet.dp_dv == 0.0 {
                     break;
                 }
                 let dv = -diff / jet.dp_dv;
-                if dv.abs() <= 1.0e-14 * v
-                    && diff.abs() <= 1.0e-9 * pressure_target + 1.0e-6
-                    && jet.dp_dv < 0.0
-                {
-                    return Ok(v);
+                let v_scale = v.abs().max((v + c_shift).abs());
+                if dv.abs() <= 4.0 * f64::EPSILON * v_scale {
+                    break;
                 }
                 let mut step = if is_liquid {
-                    dv.clamp(-0.35 * (v - v_pole), 0.5 * v)
+                    dv.clamp(-0.5 * (v - v_pole).max(v), 0.5 * v_scale)
                 } else {
                     dv.clamp(-0.5 * v, 0.8 * v)
                 };
@@ -1878,17 +1913,22 @@ impl<'a> PreparedCpa<'a> {
                     step = 0.5 * (v_min - v);
                 }
                 let cand = (v + step).max(v_min);
-                let cand_jet = self.pressure_and_derivatives(1.0 / cand)?;
+                let cand_jet = self.pressure_and_derivatives_unit(cand)?;
                 if (cand_jet.pressure - pressure_target).abs() > diff.abs()
                     && (jet.dp_dv > 0.0 || cand_jet.dp_dv > 0.0)
                 {
+                    spinodal_bounces += 1;
+                    let max_bounces = if is_liquid { 6 } else { 4 };
+                    if spinodal_bounces >= max_bounces {
+                        break;
+                    }
                     // Push out of spinodal region towards the requested branch
                     v = if is_liquid {
                         (v_min + 0.5 * (v - v_min)).max(v_min)
                     } else {
                         (v * 1.5).max(v_min)
                     };
-                    jet = self.pressure_and_derivatives(1.0 / v)?;
+                    jet = self.pressure_and_derivatives_unit(v)?;
                 } else {
                     v = cand;
                     jet = cand_jet;
@@ -1901,67 +1941,164 @@ impl<'a> PreparedCpa<'a> {
             }
         };
 
-        let bracket_root = |prefer_liquid: bool| -> Option<f64> {
-            let v_lo = (eos_min * 1.001 - c_shift).max(v_min);
-            let v_hi =
-                ((RGAS * self.temperature / pressure_target - c_shift).max(v_lo * 100.0)) * 4.0;
-            let ln_lo = v_lo.ln();
-            let ln_hi = v_hi.ln();
-            let steps = 96usize;
-            let mut chosen: Option<(f64, f64)> = None;
-            let mut prev_v = v_lo;
-            let mut prev_f = self
-                .pressure_and_derivatives(1.0 / prev_v)
-                .ok()
-                .map(|j| j.pressure - pressure_target)?;
-            for k in 1..=steps {
-                let frac = k as f64 / steps as f64;
-                let cur_v = (ln_lo + frac * (ln_hi - ln_lo)).exp();
-                let Ok(cur_jet) = self.pressure_and_derivatives(1.0 / cur_v) else {
-                    continue;
-                };
-                let cur_f = cur_jet.pressure - pressure_target;
-                if prev_f.is_finite() && cur_f.is_finite() && prev_f >= 0.0 && cur_f <= 0.0 {
-                    // Downward crossing implies mechanically stable branch (dP/dV < 0).
-                    chosen = Some((prev_v, cur_v));
-                    if prefer_liquid {
+        let v_eos_lo = (eos_min * (1.0 + 1.0e-12)).max(c_shift + v_min);
+        let v_eos_hi = ((RGAS * self.temperature / pressure_target).max(v_eos_lo * 100.0)) * 4.0;
+
+        // Bracket in EOS volume coordinates `v_eos` respecting both `v_eos > eos_min`
+        // and `v = v_eos - c_shift >= v_min > 0`, then refine with safeguarded
+        // Newton-bisection in physical volume `v`.
+        let bracket_root_range = |eos_start: f64,
+                                  eos_end: f64,
+                                  prefer_liquid: bool|
+         -> Option<f64> {
+            if !(eos_start.is_finite() && eos_end.is_finite() && eos_end > eos_start) {
+                return None;
+            }
+            let ln_lo = eos_start.ln();
+            let ln_hi = eos_end.ln();
+            let steps = 32usize;
+            let eval_eos = |v_eos: f64| -> Option<(f64, CpaPressureJet)> {
+                let v = (v_eos - c_shift).max(v_min);
+                let jet = self.pressure_and_derivatives_unit(v).ok()?;
+                Some((v, jet))
+            };
+
+            let mut bracket: Option<(f64, CpaPressureJet, f64, CpaPressureJet)> = None;
+            if prefer_liquid {
+                let (mut prev_v, mut prev_jet) = eval_eos(eos_start)?;
+                let mut prev_f = prev_jet.pressure - pressure_target;
+                for k in 1..=steps {
+                    let frac = k as f64 / steps as f64;
+                    let cur_eos = (ln_lo + frac * (ln_hi - ln_lo)).exp();
+                    let Some((cur_v, cur_jet)) = eval_eos(cur_eos) else {
+                        continue;
+                    };
+                    let cur_f = cur_jet.pressure - pressure_target;
+                    if prev_f.is_finite() && cur_f.is_finite() && prev_f >= 0.0 && cur_f <= 0.0 {
+                        bracket = Some((prev_v, prev_jet, cur_v, cur_jet));
                         break;
                     }
+                    prev_v = cur_v;
+                    prev_jet = cur_jet;
+                    prev_f = cur_f;
                 }
-                prev_v = cur_v;
-                prev_f = cur_f;
+            } else {
+                // Scan downward from high volume so a vapor root (or the absence
+                // of one) is found without unnecessary extra work.
+                let (mut hi_v, mut hi_jet) = eval_eos(eos_end)?;
+                let mut hi_f = hi_jet.pressure - pressure_target;
+                for k in (0..steps).rev() {
+                    let frac = k as f64 / steps as f64;
+                    let lo_eos = (ln_lo + frac * (ln_hi - ln_lo)).exp();
+                    let Some((lo_v, lo_jet)) = eval_eos(lo_eos) else {
+                        continue;
+                    };
+                    let lo_f = lo_jet.pressure - pressure_target;
+                    if lo_f.is_finite() && hi_f.is_finite() && lo_f >= 0.0 && hi_f <= 0.0 {
+                        bracket = Some((lo_v, lo_jet, hi_v, hi_jet));
+                        break;
+                    }
+                    hi_v = lo_v;
+                    hi_jet = lo_jet;
+                    hi_f = lo_f;
+                }
             }
-            let (mut a, mut b) = chosen?;
-            let tol = 1.0e-12 * pressure_target + 1.0e-10;
+
+            let (mut a, mut jet_a, mut b, mut jet_b) = bracket?;
+            let tight_tol = 1.0e-12 * pressure_target;
+            if (jet_a.pressure - pressure_target).abs() <= tight_tol && is_valid_root(a, &jet_a) {
+                return Some(a);
+            }
+            if (jet_b.pressure - pressure_target).abs() <= tight_tol && is_valid_root(b, &jet_b) {
+                return Some(b);
+            }
+
+            let (mut cur_v, mut cur_jet) = if (jet_a.pressure - pressure_target).abs()
+                <= (jet_b.pressure - pressure_target).abs()
+            {
+                (a, jet_a)
+            } else {
+                (b, jet_b)
+            };
+
             for _ in 0..80 {
-                let mid = 0.5 * (a + b);
-                let jet = self.pressure_and_derivatives(1.0 / mid).ok()?;
-                let f = jet.pressure - pressure_target;
-                if (f.abs() <= tol || (b - a) <= 1.0e-14 * mid) && is_valid_root(mid, &jet) {
-                    return Some(mid);
+                let f = cur_jet.pressure - pressure_target;
+                if f.abs() <= tight_tol && is_valid_root(cur_v, &cur_jet) {
+                    return Some(cur_v);
                 }
-                if f > 0.0 {
-                    a = mid;
+                let v_scale = cur_v.abs().max((cur_v + c_shift).abs());
+                if (b - a) <= 4.0 * f64::EPSILON * v_scale {
+                    break;
+                }
+                let mut next = if cur_jet.dp_dv.is_finite() && cur_jet.dp_dv < 0.0 {
+                    let cand = cur_v - f / cur_jet.dp_dv;
+                    if cand.is_finite() && cand > a && cand < b {
+                        cand
+                    } else if a > 0.0 && b / a > 16.0 {
+                        (a * b).sqrt()
+                    } else {
+                        0.5 * (a + b)
+                    }
+                } else if a > 0.0 && b / a > 16.0 {
+                    (a * b).sqrt()
                 } else {
-                    b = mid;
+                    0.5 * (a + b)
+                };
+                if next <= a || next >= b {
+                    next = 0.5 * (a + b);
                 }
+                if next <= a || next >= b {
+                    break;
+                }
+                let jet = self.pressure_and_derivatives_unit(next).ok()?;
+                let fn_val = jet.pressure - pressure_target;
+                if fn_val > 0.0 {
+                    a = next;
+                    jet_a = jet;
+                } else {
+                    b = next;
+                    jet_b = jet;
+                }
+                cur_v = next;
+                cur_jet = jet;
             }
-            let mid = 0.5 * (a + b);
-            let jet = self.pressure_and_derivatives(1.0 / mid).ok()?;
-            is_valid_root(mid, &jet).then_some(mid)
+            if is_valid_root(cur_v, &cur_jet) {
+                return Some(cur_v);
+            }
+            if is_valid_root(a, &jet_a) {
+                return Some(a);
+            }
+            if is_valid_root(b, &jet_b) {
+                return Some(b);
+            }
+            None
         };
 
-        let v_liq_0 = (eos_min * 1.12 - c_shift).max(v_min * 1.01);
+        let v_liq_0 = if eos_min * 1.12 > c_shift {
+            (eos_min * 1.12 - c_shift).max(v_min * 1.01)
+        } else if let Ok(jet_lo) = self.pressure_and_derivatives_unit(v_min)
+            && jet_lo.pressure > pressure_target
+            && jet_lo.dp_dv < 0.0
+        {
+            let step = -(jet_lo.pressure - pressure_target) / jet_lo.dp_dv;
+            if step.is_finite() && step > 0.0 {
+                (v_min + step).min((v_eos_hi - c_shift).max(v_min * 2.0))
+            } else {
+                (1.0e-6 * v_eos_pole).max(v_min * 10.0)
+            }
+        } else {
+            (1.0e-6 * v_eos_pole).max(v_min * 10.0)
+        };
         let v_vap_0 = (RGAS * self.temperature / pressure_target - c_shift).max(v_min * 2.0);
         let find_liquid = || {
             solve_from(v_liq_0, true)
                 .ok()
-                .or_else(|| bracket_root(true))
+                .or_else(|| bracket_root_range(v_eos_lo, v_eos_hi, true))
         };
         let find_vapor = || {
             solve_from(v_vap_0, false)
                 .ok()
-                .or_else(|| bracket_root(false))
+                .or_else(|| bracket_root_range(v_eos_lo, v_eos_hi, false))
         };
 
         match phase {
@@ -1972,8 +2109,23 @@ impl<'a> PreparedCpa<'a> {
                 .or_else(find_vapor)
                 .ok_or(Error::NotConverged("CPA volume root")),
             Phase::MinimumGibbs => {
-                let liq = find_liquid();
-                let vap = find_vapor();
+                let liq_direct = solve_from(v_liq_0, true).ok();
+                let vap_direct = solve_from(v_vap_0, false).ok();
+                let (liq, vap) = match (liq_direct, vap_direct) {
+                    (Some(vl), Some(vv)) => (Some(vl), Some(vv)),
+                    (Some(vl), None) => {
+                        let vv = bracket_root_range((vl + c_shift) * 1.05, v_eos_hi, false);
+                        (Some(vl), vv)
+                    }
+                    (None, Some(vv)) => {
+                        let vl = bracket_root_range(v_eos_lo, (vv + c_shift) * 0.95, true);
+                        (vl, Some(vv))
+                    }
+                    (None, None) => (
+                        bracket_root_range(v_eos_lo, v_eos_hi, true),
+                        bracket_root_range(v_eos_lo, v_eos_hi, false),
+                    ),
+                };
                 match (liq, vap) {
                     (Some(vl), Some(vv)) => {
                         if (vl - vv).abs() <= 1.0e-7 * vl.max(vv) {

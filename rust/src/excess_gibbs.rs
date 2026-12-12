@@ -342,8 +342,8 @@ pub fn excess_gibbs_cubic_mix(
 }
 
 /// GE cubic coefficients with explicit first/second extensive covolume
-/// derivatives (constant pure covolumes). The ordinary linear-covolume entry
-/// point is retained above.
+/// derivatives (constant pure covolumes). Preserves the exact constant-beta
+/// arithmetic order and avoids dynamic-beta scratch allocations.
 #[allow(clippy::too_many_arguments)]
 pub fn excess_gibbs_cubic_mix_with_covolume(
     ge_mix: &ExcessGibbsMixture,
@@ -358,25 +358,115 @@ pub fn excess_gibbs_cubic_mix_with_covolume(
     b_partial: &[f64],
     b_second: &[f64],
 ) -> Result<ExcessGibbsCubicJet> {
-    let zeros = vec![0.0; ge_mix.nc];
-    excess_gibbs_cubic_mix_with_covolume_jet(
-        ge_mix,
-        kind,
-        temperature,
-        mole_fractions,
-        b_pure,
-        &zeros,
-        &zeros,
-        a_pure,
-        da_dt_pure,
-        d2a_dt2_pure,
-        b_mix,
-        0.0,
-        0.0,
-        b_partial,
-        &zeros,
-        b_second,
-    )
+    let nc = ge_mix.nc;
+    if nc == 0
+        || mole_fractions.len() != nc
+        || b_pure.len() != nc
+        || a_pure.len() != nc
+        || da_dt_pure.len() != nc
+        || d2a_dt2_pure.len() != nc
+        || b_partial.len() != nc
+        || b_second.len() != nc * nc
+    {
+        return Err(Error::InvalidInput(
+            "component count mismatch in ExcessGibbs",
+        ));
+    }
+
+    // The UNIFAC mixing rules (UNIFAC, UMR, VTPR) use the zero-pressure limit
+    // of the cubic equation; every other excess Gibbs model uses the
+    // infinite-pressure limit.
+    let (kernel, lambda_ge) = if ge_mix.mrule.is_unifac() {
+        let database = ge_mix.unifac.as_ref().ok_or(Error::InvalidInput(
+            "UNIFAC mixing rule without a group database",
+        ))?;
+        let ge = database.excess_gibbs(temperature, mole_fractions)?;
+        (
+            ExcessGibbsKernel {
+                gibbs: ge.gibbs,
+                dg_dt: ge.dg_dt,
+                d2g_dt2: ge.d2g_dt2,
+                dg_dn: ge.dg_dn,
+                d2g_dn_dt: ge.d2g_dn_dt,
+                d2g_dn_dn: ge.d2g_dn_dn,
+            },
+            excess_gibbs_limit(kind, GeLimit::Zero),
+        )
+    } else {
+        let lambda_ge = excess_gibbs_limit(kind, GeLimit::Infinite);
+        (
+            hv_nrtl_kernel(
+                ge_mix,
+                lambda_ge,
+                temperature,
+                mole_fractions,
+                b_pure,
+                a_pure,
+                da_dt_pure,
+                d2a_dt2_pure,
+                true,
+            )?,
+            lambda_ge,
+        )
+    };
+
+    let g_ex = kernel.gibbs;
+    let dg_ex_dt = kernel.dg_dt;
+    let d2g_ex_dt2 = kernel.d2g_dt2;
+    let dg_ex_dni = kernel.dg_dn;
+    let d2g_ex_dni_dt = kernel.d2g_dn_dt;
+    let g_second = kernel.d2g_dn_dn;
+
+    // Combine with cubic covolume B = b_mix to obtain a_mix and derivatives
+    let mut sum_aa_b = 0.0;
+    let mut sum_da_b = 0.0;
+    let mut sum_d2a_b = 0.0;
+
+    for i in 0..nc {
+        let bi = b_pure[i];
+        let zi = mole_fractions[i];
+        sum_aa_b += zi * a_pure[i] / bi;
+        sum_da_b += zi * da_dt_pure[i] / bi;
+        sum_d2a_b += zi * d2a_dt2_pure[i] / bi;
+    }
+
+    let a_mix = b_mix * (sum_aa_b - g_ex / lambda_ge);
+    let da_dt = b_mix * (sum_da_b - dg_ex_dt / lambda_ge);
+    let d2a_dt2 = b_mix * (sum_d2a_b - d2g_ex_dt2 / lambda_ge);
+
+    let mut da_dni = Vec::with_capacity(nc);
+    let mut d2a_dnid_t = Vec::with_capacity(nc);
+
+    for i in 0..nc {
+        let bi = b_pure[i];
+        // ai = (bi / B) * A + B * (a_i / b_i - dGex/dni / lambda_ge)
+        let ai =
+            (b_partial[i] / b_mix) * a_mix + b_mix * (a_pure[i] / bi - dg_ex_dni[i] / lambda_ge);
+        let ait = (b_partial[i] / b_mix) * da_dt
+            + b_mix * (da_dt_pure[i] / bi - d2g_ex_dni_dt[i] / lambda_ge);
+        da_dni.push(ai);
+        d2a_dnid_t.push(ait);
+    }
+
+    let mut d2a_dn_dn = vec![0.; nc * nc];
+    for i in 0..nc {
+        for j in 0..nc {
+            d2a_dn_dn[i * nc + j] = (b_second[i * nc + j] * a_mix
+                + b_partial[j] * da_dni[i]
+                + b_partial[i] * da_dni[j])
+                / b_mix
+                - 2. * b_partial[i] * b_partial[j] * a_mix / (b_mix * b_mix)
+                - b_mix * g_second[i * nc + j] / lambda_ge;
+        }
+    }
+    Ok(ExcessGibbsCubicJet {
+        a_mix,
+        da_dt,
+        d2a_dt2,
+        da_dni,
+        d2a_dnid_t,
+        d2a_dn_dn,
+    })
 }
 
 /// GE cubic coefficients carrying the full temperature- and composition-dependent

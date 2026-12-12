@@ -980,6 +980,7 @@ impl Cubic {
         if composition.len() != count {
             return Err(Error::InvalidInput("composition mismatch"));
         }
+        self.validate_beta_mixing_compatibility()?;
         let mixture = self.excess_gibbs.as_ref().ok_or(Error::Unsupported(
             "the excess Gibbs model needs the mixing rule of the model",
         ))?;
@@ -1025,6 +1026,7 @@ impl Cubic {
         if composition.len() != count {
             return Err(Error::InvalidInput("composition mismatch"));
         }
+        self.validate_beta_mixing_compatibility()?;
         let mixture = self.excess_gibbs.as_ref().ok_or(Error::Unsupported(
             "the Wong-Sandler mixing rule needs the excess Gibbs model",
         ))?;
@@ -1755,6 +1757,17 @@ impl Cubic {
         }
     }
 
+    #[inline]
+    fn validate_beta_mixing_compatibility(&self) -> Result<()> {
+        if self.variable_beta && self.mixing_rule.is_excess_gibbs() && !self.mixing_rule.is_unifac()
+        {
+            return Err(Error::Unsupported(
+                "temperature-dependent covolume beta is not supported with Huron-Vidal, NRTL, or Wong-Sandler mixing",
+            ));
+        }
+        Ok(())
+    }
+
     /// Value-only molar mixture attraction `a(T, x)` (`[Pa m^6 / mol^2]`) and
     /// covolume `b(T, x)` (`[m^3 / mol]`) without computing or allocating
     /// derivative buffers or composition Hessians.
@@ -1772,6 +1785,7 @@ impl Cubic {
                 "normalized composition matching the model required",
             ));
         }
+        self.validate_beta_mixing_compatibility()?;
         let n = self.components.len();
         if self.mixing_rule.is_wong_sandler() {
             let mixture = self.excess_gibbs.as_ref().ok_or(Error::Unsupported(
@@ -1832,16 +1846,18 @@ impl Cubic {
         }
 
         // Evaluate scalar covolume b(T, x) without derivative vectors.
-        let mut b_pure = Vec::with_capacity(n);
-        if self.variable_beta {
+        let b_pure_owned = if self.variable_beta {
+            let mut v = Vec::with_capacity(n);
             for i in 0..n {
                 let tc = self.components[i].critical_temperature;
                 let bv = self.beta[i].evaluate(temperature, tc)?.value;
-                b_pure.push(self.bi[i] * bv);
+                v.push(self.bi[i] * bv);
             }
+            Some(v)
         } else {
-            b_pure.extend_from_slice(&self.bi);
-        }
+            None
+        };
+        let b_pure: &[f64] = b_pure_owned.as_deref().unwrap_or(&self.bi);
         let b = if !self.uses_quadratic_covolume() {
             composition
                 .iter()
@@ -1862,11 +1878,6 @@ impl Cubic {
         positive(b, "mixture covolume")?;
 
         if let Some(ge) = &self.excess_gibbs {
-            if self.variable_beta && !ge.mrule.is_unifac() {
-                return Err(Error::Unsupported(
-                    "temperature-dependent covolume beta is not supported with Huron-Vidal, NRTL, or Wong-Sandler mixing",
-                ));
-            }
             let mut a_pure = Vec::with_capacity(n);
             for i in 0..n {
                 let tc = self.components[i].critical_temperature;
@@ -1882,7 +1893,7 @@ impl Cubic {
                 self.kind,
                 temperature,
                 composition,
-                &b_pure,
+                b_pure,
                 &a_pure,
                 b,
             )?;
@@ -1921,6 +1932,7 @@ impl Cubic {
                 "normalized composition matching the model required",
             ));
         }
+        self.validate_beta_mixing_compatibility()?;
         let n = self.components.len();
         // The composition, the partial attraction parameters, the partial
         // covolumes and the three square-root factors share one allocation.
@@ -2115,9 +2127,6 @@ impl Cubic {
             let mut a_pure = Vec::with_capacity(n);
             let mut da_pure = Vec::with_capacity(n);
             let mut d2a_pure = Vec::with_capacity(n);
-            let mut b_pure = Vec::with_capacity(n);
-            let mut b_pure_t = Vec::with_capacity(n);
-            let mut b_pure_tt = Vec::with_capacity(n);
             for i in 0..n {
                 let tc = self.components[i].critical_temperature;
                 let crate::AlphaValue {
@@ -2128,45 +2137,63 @@ impl Cubic {
                 a_pure.push(self.a0[i] * alpha);
                 da_pure.push(self.a0[i] * alpha_t);
                 d2a_pure.push(self.a0[i] * alpha_tt);
-                if let Some(beta) = &beta {
-                    b_pure.push(beta.components[i].value);
-                    b_pure_t.push(beta.components[i].dt);
-                    b_pure_tt.push(beta.components[i].dtt);
-                } else {
-                    b_pure.push(self.bi[i]);
-                    b_pure_t.push(0.0);
-                    b_pure_tt.push(0.0);
-                }
             }
-            let (b_t, b_tt, b_partial_t): (f64, f64, Vec<f64>) = match &beta {
-                Some(beta) => (beta.dt, beta.dtt, beta.partial_t.clone()),
-                None => (0.0, 0.0, vec![0.0; n]),
+            let jet = if let Some(beta) = &beta {
+                let mut b_pure = Vec::with_capacity(n);
+                let mut b_pure_t = Vec::with_capacity(n);
+                let mut b_pure_tt = Vec::with_capacity(n);
+                for comp_b in &beta.components {
+                    b_pure.push(comp_b.value);
+                    b_pure_t.push(comp_b.dt);
+                    b_pure_tt.push(comp_b.dtt);
+                }
+                let mut b_second = vec![0.; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let bij = self.pair_covolume(i, j, b_pure[i], b_pure[j]);
+                        b_second[i * n + j] = 2.0 * bij - buffer[2 * n + i] - buffer[2 * n + j];
+                    }
+                }
+                crate::excess_gibbs::excess_gibbs_cubic_mix_with_covolume_jet(
+                    ge,
+                    self.kind,
+                    temperature,
+                    composition,
+                    &b_pure,
+                    &b_pure_t,
+                    &b_pure_tt,
+                    &a_pure,
+                    &da_pure,
+                    &d2a_pure,
+                    b,
+                    beta.dt,
+                    beta.dtt,
+                    &buffer[2 * n..3 * n],
+                    &beta.partial_t,
+                    &b_second,
+                )?
+            } else {
+                let mut b_second = vec![0.; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let bij = self.pair_covolume(i, j, self.bi[i], self.bi[j]);
+                        b_second[i * n + j] = 2.0 * bij - buffer[2 * n + i] - buffer[2 * n + j];
+                    }
+                }
+                crate::excess_gibbs::excess_gibbs_cubic_mix_with_covolume(
+                    ge,
+                    self.kind,
+                    temperature,
+                    composition,
+                    &self.bi,
+                    &a_pure,
+                    &da_pure,
+                    &d2a_pure,
+                    b,
+                    &buffer[2 * n..3 * n],
+                    &b_second,
+                )?
             };
-            let mut b_second = vec![0.; n * n];
-            for i in 0..n {
-                for j in 0..n {
-                    let bij = self.pair_covolume(i, j, b_pure[i], b_pure[j]);
-                    b_second[i * n + j] = 2.0 * bij - buffer[2 * n + i] - buffer[2 * n + j];
-                }
-            }
-            let jet = crate::excess_gibbs::excess_gibbs_cubic_mix_with_covolume_jet(
-                ge,
-                self.kind,
-                temperature,
-                composition,
-                &b_pure,
-                &b_pure_t,
-                &b_pure_tt,
-                &a_pure,
-                &da_pure,
-                &d2a_pure,
-                b,
-                b_t,
-                b_tt,
-                &buffer[2 * n..3 * n],
-                &b_partial_t,
-                &b_second,
-            )?;
             for (slot, &ai) in buffer[n..2 * n].iter_mut().zip(jet.da_dni.iter()) {
                 *slot = 0.5 * ai;
             }
@@ -2318,17 +2345,16 @@ impl PreparedState<'_> {
         self.translation.as_ref()
     }
 
-    /// Allocation-free scalar pressure jet `(f, f_v, f_vv, f_tv)` on a unit-mole
-    /// basis (`N = 1`, molar volume `v_unit [m^3/mol]`).
-    pub(crate) fn residual_helmholtz_pressure_jet_unit(
+    /// Allocation-free scalar cubic pressure jet `(f, p, dp_dv, dp_dt)` on a
+    /// unit-mole basis (`N = 1`, molar volume `v_unit [m^3/mol]`), evaluating
+    /// pressure directly at `v_eos = v_unit + c` without `1/v_unit` cancellation.
+    pub(crate) fn cubic_pressure_and_helmholtz_unit(
         &self,
         v_unit: f64,
     ) -> Result<(f64, f64, f64, f64)> {
         self.volume_check(v_unit)?;
         let t = self.temperature;
         let rt = R * t;
-        let inv_rt = 1.0 / rt;
-        let inv_t = 1.0 / t;
         let b_t = self.beta.as_ref().map_or(0.0, |beta| beta.dt);
         let (c, c_t) = self
             .translation
@@ -2336,32 +2362,34 @@ impl PreparedState<'_> {
             .map_or((0.0, 0.0), |tr| (tr.c, tr.ct));
         let v_eos = v_unit + c;
         let free = v_eos - self.b;
-        let inv_free2 = 1.0 / (free * free);
-        let w_t = c_t - b_t;
+        let inv_free = 1.0 / free;
+        let inv_free2 = inv_free * inv_free;
 
-        let f_rep = -((c - self.b) / v_unit).ln_1p();
-        let f_rep_v = (c - self.b) / (v_unit * free);
-        let f_rep_tv = inv_free2 * w_t;
-        let f_rep_vv = (self.b - c) * (2.0 * v_unit + c - self.b) / (v_unit * v_unit * free * free);
-
+        let f_rep = if (c - self.b).abs() < 0.5 * v_unit {
+            -((c - self.b) / v_unit).ln_1p()
+        } else {
+            -(free / v_unit).ln()
+        };
         let (d1, d2) = self.model.kind.deltas();
         let (i_val, _, _) = self.attraction_integral_derivatives(v_eos);
+        let f_cubic = f_rep - (self.a / rt) * i_val;
+
         let denom = (v_eos + d1 * self.b) * (v_eos + d2 * self.b);
-        let denom2 = denom * denom;
-        let i_ve = -1.0 / denom;
-        let i_veve = (2.0 * v_eos + (d1 + d2) * self.b) / denom2;
-        let i_veb = ((d1 + d2) * v_eos + 2.0 * d1 * d2 * self.b) / denom2;
+        let inv_denom = 1.0 / denom;
+        let inv_denom2 = inv_denom * inv_denom;
+        let slope = 2.0 * v_eos + (d1 + d2) * self.b;
 
-        let alpha = self.a * inv_rt;
-        let alpha_t = (self.at - self.a * inv_t) * inv_rt;
-        let i_tv = i_veve * c_t + i_veb * b_t;
+        let p = rt * inv_free - self.a * inv_denom;
+        let dp_dv = -rt * inv_free2 + self.a * slope * inv_denom2;
 
-        Ok((
-            f_rep - alpha * i_val,
-            f_rep_v - alpha * i_ve,
-            f_rep_vv - alpha * i_veve,
-            f_rep_tv - (alpha_t * i_ve + alpha * i_tv),
-        ))
+        let ddenom_db = (d1 + d2) * v_eos + 2.0 * d1 * d2 * self.b;
+        let mut dp_dt = R * inv_free - self.at * inv_denom
+            + (rt * inv_free2 + self.a * ddenom_db * inv_denom2) * b_t;
+        if c_t != 0.0 {
+            dp_dt += dp_dv * c_t;
+        }
+
+        Ok((f_cubic, p, dp_dv, dp_dt))
     }
 
     /// Complete 10-block reduced residual Helmholtz energy `F = A^res / (R T)`

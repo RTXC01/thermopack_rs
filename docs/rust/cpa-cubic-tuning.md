@@ -100,33 +100,50 @@ jobs of `.github/workflows/rust.yml`.
     plus `fugacity_derivatives_into` and TP partial-molar vs raw-mole
     conventions.
   - Single-root CPA liquid recovery (280 K / 500 kPa pure `H2O` for `Liquid`,
-    `Vapor`, and `MinimumGibbs`) and prepared saturation temperature mismatch
+    `Vapor`, and `MinimumGibbs`), positive-pressure conditioning-aware closure
+    at ultra-low pressures (300 K / `1e-8 Pa` and 500 K / `1e-10 Pa`), active
+    translated physical-volume boundary recovery (`c = 1.7948982543002408e-5`,
+    `V = 1e-13 m^3/mol`), and prepared saturation temperature mismatch
     re-preparation.
   - Euler homogeneity (`F = sum_i n_i F_n[i] + V F_V`), scaling invariance from
     `1e-140` to `1e12` mol (`calc_bmix_cubic` down to `5e-201` mol), and exact
     zero-mole infinite-dilution `X_k` / `F_n` limits.
-  - Equal-dimension nonidentity dissociation, multi-salt absent-ion non-`NaN`
-    and atomic `mod_fugacity` rollback in `ApparentComposition`; atomic CPA
+  - Equal-dimension nonidentity dissociation, asymmetric salt-salt fugacity
+    Jacobian row/column order (`Na+/K+`), multi-salt absent-ion non-`NaN` and
+    atomic `mod_fugacity` rollback in `ApparentComposition`; atomic CPA
     association updates; legacy vs EOS-specific CPA-PR selection; WS dimension
-    and `HvWongSandler` guards; `set_unifac_group_interaction`; rollback-safe
-    `redefine_critical_parameters`; and negative fixture-validator tests.
+    and `HvWongSandler` guards; unified variable-beta + WS/HVWS rejection across
+    both value (`ExtCsp::shape_factors`, `ExtCsp::volume_tp`) and derivative
+    (`ExtCsp::pressure_tv`, `Cubic::prepare`) paths; `set_unifac_group_interaction`;
+    rollback-safe `redefine_critical_parameters`; and negative fixture-validator
+    tests.
 
 ## Hot-path release performance (`cargo bench --bench cpa`)
 
 Directly measured with `cargo bench --bench cpa` (`--release` profile, Windows
-x86_64, 5 rounds per benchmark; checksums emitted directly by `rust/benches/cpa.rs`):
+x86_64, 5 rounds per benchmark; checksums emitted directly by `rust/benches/cpa.rs`).
+Constant-beta excess-Gibbs models (`NRTL`, `HV1`, `HV2`, ordinary `VTPR`/`UMR`)
+keep the lean allocation-free constant-beta path (`excess_gibbs_cubic_mix_with_covolume`),
+while dynamic/quantum beta dispatches to `excess_gibbs_cubic_mix_with_covolume_jet`.
+On already-valid CPA hot paths (`cpa_h2o_280k_vol_liquid`), no fallback bracketing
+runs; on one-root opposite-phase fallback (`cpa_h2o_280k_vol_vapor` and
+`cpa_h2o_280k_vol_min_gibbs`), early spinodal-bounce detection, downward 32-step
+EOS-volume scanning, and safeguarded Newton-bisection bound fallback latency:
 
 | Benchmark | Median | Min | Max | Raw Checksum |
 |---|---:|---:|---:|---:|
-| `cpa_h2o_pressure_and_derivs` | 4.77 us | 3.94 us | 5.44 us | `5.054958e5` |
-| `cpa_h2o_state` | 7.17 us | 6.79 us | 8.79 us | `3.781296e6` |
-| `cpa_bin_tvn_prepared` (10-block TVN) | 11.55 us | 11.14 us | 12.77 us | `-1.025117e5` |
-| `cpa_bin_state_tp` (root + full TP derivs) | 80.16 us | 72.72 us | 81.79 us | `1.412377e5` |
-| `cpa_hv2_tvn_prepared` | 11.82 us | 11.26 us | 13.11 us | `-1.959235e6` |
-| `cubic_hvws_prepare_tvn` (analytic Q) | 2.79 us | 2.21 us | 2.98 us | `-1.180066e4` |
-| `cubic_vtpr_prepare_tvn` (`s = 4/3`) | 6.03 us | 5.82 us | 7.35 us | `-4.150228e4` |
-| `cubic_umr_prepare_tvn` (`s = 2.0`) | 7.70 us | 7.06 us | 7.91 us | `-2.464302e4` |
-| `apparent_tp_lnfug_3x5` | 0.54 us | 0.38 us | 0.55 us | `1.792586e5` |
+| `cpa_h2o_pressure_and_derivs` | 2.76 us | 2.68 us | 2.86 us | `5.054958e5` |
+| `cpa_h2o_state` | 3.95 us | 3.87 us | 4.14 us | `3.781296e6` |
+| `cpa_h2o_280k_vol_liquid` (direct root) | 21.05 us | 20.96 us | 22.43 us | `8.851706e3` |
+| `cpa_h2o_280k_vol_vapor` (one-root fallback) | 146.65 us | 137.19 us | 201.52 us | `1.770341e3` |
+| `cpa_h2o_280k_vol_min_gibbs` (one-root fallback) | 152.35 us | 146.59 us | 159.48 us | `1.770341e3` |
+| `cpa_bin_tvn_prepared` (10-block TVN) | 6.59 us | 6.27 us | 6.68 us | `-1.025117e5` |
+| `cpa_bin_state_tp` (root + full TP derivs) | 43.11 us | 42.52 us | 43.95 us | `1.412377e5` |
+| `cpa_hv2_tvn_prepared` | 6.43 us | 6.26 us | 6.48 us | `-1.959235e6` |
+| `cubic_hvws_prepare_tvn` (analytic Q) | 1.32 us | 1.29 us | 1.36 us | `-1.180066e4` |
+| `cubic_vtpr_prepare_tvn` (`s = 4/3`) | 3.52 us | 3.51 us | 3.73 us | `-4.150228e4` |
+| `cubic_umr_prepare_tvn` (`s = 2.0`) | 3.72 us | 3.65 us | 3.82 us | `-2.464302e4` |
+| `apparent_tp_lnfug_3x5` | 0.26 us | 0.25 us | 0.27 us | `1.792586e5` |
 
 ## Remaining gaps outside this PR
 

@@ -250,8 +250,7 @@ impl ApparentComposition {
                         out[i * self.nc + k] = sum_ik;
                     }
                 }
-                // Salt-salt differentials:
-                // Fortran line 146: F_nn(k,i) += Fe_nn(l,j) * v_stoich(k,j) * v_stoich(i,l)
+                // Salt-salt differentials: F_nn[k, i] = sum_{j, l} V[k, j] * Fe_nn[j, l] * V[i, l]
                 for k in self.ncsym..self.nc {
                     for i in self.ncsym..self.nc {
                         let mut sum = 0.0;
@@ -265,7 +264,7 @@ impl ApparentComposition {
                                 if v_il == 0.0 {
                                     continue;
                                 }
-                                sum += fe_nn[l * self.nce + j] * v_kj * v_il;
+                                sum += fe_nn[j * self.nce + l] * v_kj * v_il;
                             }
                         }
                         out[k * self.nc + i] = sum;
@@ -410,7 +409,7 @@ impl ApparentComposition {
                             if v_il == 0.0 {
                                 continue;
                             }
-                            val += dln_real[l * self.nce + j] * v_kj * v_il;
+                            val += dln_real[j * self.nce + l] * v_kj * v_il;
                         }
                     }
                     let dik = if i == k && n[k] > 0.0 {

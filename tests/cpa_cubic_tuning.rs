@@ -18,8 +18,8 @@ use std::fs;
 use thermopack_rs::wong_sandler::{Fraction, WongSandlerData, fidel_alpha};
 use thermopack_rs::{
     AlphaCorrelation, ApparentComposition, Cpa, CpaCubicKind, CpaOptions, Cubic, CubicHelmholtz,
-    CubicKind, CubicOptions, DeltaCombRule, HvPairParams, MixingRule, Phase, R, TranslationKind,
-    VolumeShiftParams, WsPairParams, init_umr, init_vtpr,
+    CubicKind, CubicOptions, DeltaCombRule, Error, ExtCsp, ExtCspOptions, HvPairParams, MixingRule,
+    Phase, R, TranslationKind, VolumeShiftParams, WsPairParams, init_umr, init_vtpr,
 };
 
 fn assert_close(label: &str, actual: f64, expected: f64, atol: f64, rtol: f64) {
@@ -2189,5 +2189,276 @@ fn wong_sandler_guards_bmix_normalization_critical_rollback_and_cpa_vshift() {
         z_fd,
         1e-9,
         1e-6,
+    );
+}
+
+#[test]
+fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundary() {
+    // Round 2 Finding #2: CPA root exits must require positive evaluated pressure
+    // and conditioning-aware closure; never accept 0 Pa or negative-pressure liquid roots.
+    let h2o = Cpa::new(&["H2O"]).unwrap();
+    for (t, p_target) in [(300.0, 1.0e-8), (500.0, 1.0e-10)] {
+        let prep = h2o.prepare(t, &[1.0]).unwrap();
+        let v_vap = prep.volume(p_target, Phase::Vapor).unwrap();
+        let jet_vap = prep.pressure_and_derivatives(1.0 / v_vap).unwrap();
+        assert!(jet_vap.pressure > 0.0 && jet_vap.dp_dv < 0.0);
+        assert_close(
+            &format!("H2O {t}K/{p_target:e}Pa vapor P closure"),
+            jet_vap.pressure,
+            p_target,
+            0.0,
+            1e-7,
+        );
+        // Any accepted root for Liquid or MinimumGibbs must also be strictly positive,
+        // mechanically stable, and pressure-closing (never 0 Pa / negative P), and
+        // state_tp must succeed whenever volume returns Ok.
+        for phase in [Phase::Liquid, Phase::MinimumGibbs] {
+            match prep.volume(p_target, phase) {
+                Ok(v) => {
+                    assert!(v > 0.0);
+                    let jet = prep.pressure_and_derivatives(1.0 / v).unwrap();
+                    assert!(
+                        jet.pressure > 0.0 && jet.dp_dv < 0.0,
+                        "H2O {t}K/{p_target:e}Pa {phase:?}: invalid jet P={} dP/dV={}",
+                        jet.pressure,
+                        jet.dp_dv
+                    );
+                    assert_close(
+                        &format!("H2O {t}K/{p_target:e}Pa {phase:?} P closure"),
+                        jet.pressure,
+                        p_target,
+                        0.0,
+                        1e-6,
+                    );
+                    let st = h2o.state_tp(t, p_target, &[1.0], phase).unwrap();
+                    assert!(st.compressibility_factor.value > 0.0);
+                }
+                Err(Error::NotConverged(_)) => {}
+                Err(other) => {
+                    panic!("unexpected error at {t}K/{p_target:e}Pa {phase:?}: {other:?}")
+                }
+            }
+        }
+    }
+    // Ordinary stable two-root state (H2O at 400 K, 200 kPa) still distinguishes Liquid & Vapor.
+    let prep400 = h2o.prepare(400.0, &[1.0]).unwrap();
+    let vl400 = prep400.volume(2.0e5, Phase::Liquid).unwrap();
+    let vv400 = prep400.volume(2.0e5, Phase::Vapor).unwrap();
+    assert!(vl400 < 5.0e-5 && vv400 > 1.0e-2);
+    assert_close(
+        "400K liquid P",
+        prep400
+            .pressure_and_derivatives(1.0 / vl400)
+            .unwrap()
+            .pressure,
+        2.0e5,
+        1e-4,
+        1e-9,
+    );
+    assert_close(
+        "400K vapor P",
+        prep400
+            .pressure_and_derivatives(1.0 / vv400)
+            .unwrap()
+            .pressure,
+        2.0e5,
+        1e-4,
+        1e-9,
+    );
+
+    // Round 2 Finding #3: active physical-volume boundary when constant c > eos_min.
+    let mut shifted = Cpa::new(&["H2O"]).unwrap();
+    let c_large = 1.794_898_254_300_241e-5;
+    shifted
+        .set_volume_shift_parameters(
+            0,
+            VolumeShiftParams {
+                coefficients: [c_large, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ci_type: TranslationKind::Constant,
+            },
+        )
+        .unwrap();
+    shifted.set_volume_translation_enabled(true);
+    let prep_s = shifted.prepare(300.0, &[1.0]).unwrap();
+    let v_target = 1.0e-13;
+    let jet_target = prep_s.pressure_and_derivatives(1.0 / v_target).unwrap();
+    assert!(
+        jet_target.pressure > 0.0 && jet_target.dp_dv < 0.0,
+        "expected positive stable liquid pressure at V=1e-13, got {jet_target:?}"
+    );
+    let v_liq = prep_s
+        .volume(jet_target.pressure, Phase::Liquid)
+        .expect("translated liquid root near physical-volume boundary should be found");
+    assert_close("translated boundary liquid V", v_liq, v_target, 1e-18, 1e-6);
+    let jet_liq = prep_s.pressure_and_derivatives(1.0 / v_liq).unwrap();
+    assert_close(
+        "translated boundary liquid P closure",
+        jet_liq.pressure,
+        jet_target.pressure,
+        1e-4,
+        1e-7,
+    );
+    let st_liq = shifted
+        .state_tp(300.0, jet_target.pressure, &[1.0], Phase::Liquid)
+        .unwrap();
+    assert!(st_liq.compressibility_factor.value > 0.0 && st_liq.volume < 1.0e-11);
+    let v_vap = prep_s.volume(jet_target.pressure, Phase::Vapor).unwrap();
+    assert!(
+        v_vap > 1.0e-3,
+        "expected vapor root at high volume, got {v_vap:e}"
+    );
+}
+
+#[test]
+fn extcsp_and_cubic_reject_variable_beta_wong_sandler_consistently() {
+    // Round 2 Finding #4: dynamic beta + WS / HvWongSandler must be rejected uniformly
+    // across both value-only (shape_factors, volume_tp) and derivative (pressure_tv) paths.
+    let ws2 = WongSandlerData::new(2);
+    for (label, mixing, ws_opt) in [
+        ("HvWongSandler", MixingRule::HvWongSandler, None),
+        ("WongSandler", MixingRule::WongSandler, Some(&ws2)),
+    ] {
+        let ext = ExtCsp::with_options(
+            &["H2", "C3"],
+            ExtCspOptions {
+                shape_eos: CubicKind::PengRobinson,
+                shape_mixing: mixing,
+                parameter_reference: "QuantumCubic/DEFAULT",
+                wong_sandler: ws_opt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err_sf = ext.shape_factors(220.0, &[0.4, 0.6]).unwrap_err();
+        assert!(
+            matches!(err_sf, Error::Unsupported(_)),
+            "{label} shape_factors expected Unsupported, got {err_sf:?}"
+        );
+        let err_vol = ext
+            .volume_tp(220.0, 1.0e5, &[0.4, 0.6], Phase::Vapor)
+            .unwrap_err();
+        assert!(
+            matches!(err_vol, Error::Unsupported(_)),
+            "{label} volume_tp expected Unsupported, got {err_vol:?}"
+        );
+        let err_ptv = ext.pressure_tv(220.0, 2.0e-3, &[0.4, 0.6]).unwrap_err();
+        assert!(
+            matches!(err_ptv, Error::Unsupported(_)),
+            "{label} pressure_tv expected Unsupported, got {err_ptv:?}"
+        );
+
+        let cb = Cubic::with_options(
+            CubicKind::PengRobinson,
+            &["H2", "C3"],
+            CubicOptions {
+                mixing_rule: mixing,
+                parameter_reference: "QuantumCubic/DEFAULT",
+                wong_sandler: ws_opt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cb.prepare(220.0, &[0.4, 0.6]),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            cb.wong_sandler_coefficients(220.0, &[0.4, 0.6]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn apparent_composition_asymmetric_salt_salt_fugacity_jacobian_matches_fd() {
+    // Round 2 Finding #5: equal-dimension 5x5 H2O + NaCl/KCl/NaBr/KBr mapping with
+    // asymmetric real fugacity Jacobian ln_phi_real[Na+] = 0.7 * n_real[K+].
+    let mut app = ApparentComposition::with_ncsym(5, 5, 1).unwrap();
+    // Real indices: 0=H2O, 1=Na+, 2=K+, 3=Cl-, 4=Br-
+    // Apparent indices: 0=H2O, 1=NaCl, 2=KCl, 3=NaBr, 4=KBr
+    app.set_v_stoich(1, 1, 1.0).unwrap();
+    app.set_v_stoich(1, 3, 1.0).unwrap();
+    app.set_v_stoich(2, 2, 1.0).unwrap();
+    app.set_v_stoich(2, 3, 1.0).unwrap();
+    app.set_v_stoich(3, 1, 1.0).unwrap();
+    app.set_v_stoich(3, 4, 1.0).unwrap();
+    app.set_v_stoich(4, 2, 1.0).unwrap();
+    app.set_v_stoich(4, 4, 1.0).unwrap();
+
+    let n = [0.50, 0.05, 0.10, 0.16, 0.19];
+    let ne = app.apparent_to_real_mole_numbers(&n).unwrap();
+    let eval_lnfug = |n_vec: &[f64]| -> Vec<f64> {
+        let ne_loc = app.apparent_to_real_mole_numbers(n_vec).unwrap();
+        let mut lnf_r = vec![0.0; 5];
+        lnf_r[1] = 0.7 * ne_loc[2]; // ln_phi_real[Na+] = 0.7 * n_real[K+]
+        app.tp_lnfug_apparent(n_vec, &ne_loc, 1.0e5, &lnf_r, None, None, None)
+            .unwrap()
+            .ln_fugacity
+    };
+
+    let (na, k, nc) = (1usize, 2usize, 5usize);
+    let mut lnf_r = vec![0.0; nc];
+    lnf_r[na] = 0.7 * ne[k];
+    let mut dln_r = vec![0.0; nc * nc];
+    dln_r[na * nc + k] = 0.7; // d(ln_phi_real[Na+]) / d(n_real[K+]) = 0.7 (asymmetric)
+
+    let res = app
+        .tp_lnfug_apparent(&n, &ne, 1.0e5, &lnf_r, None, None, Some(&dln_r))
+        .unwrap();
+    let dn = res.dn.unwrap();
+    // Exact check from Sol's reproduction: dn[NaCl, KCl] = 5.7, dn[KCl, NaCl] = 5.0
+    assert_close(
+        "asymmetric dn[NaCl, KCl]",
+        dn[na * nc + k],
+        5.7,
+        1e-12,
+        1e-12,
+    );
+    assert_close(
+        "asymmetric dn[KCl, NaCl]",
+        dn[k * nc + na],
+        5.0,
+        1e-12,
+        1e-12,
+    );
+
+    // Full 5x5 centered-difference verification
+    let h = 1.0e-6;
+    for col in 0..nc {
+        let (mut np, mut nm) = (n, n);
+        np[col] += h;
+        nm[col] -= h;
+        let fp = eval_lnfug(&np);
+        let fm = eval_lnfug(&nm);
+        for row in 0..nc {
+            let fd = (fp[row] - fm[row]) / (2.0 * h);
+            assert_close(
+                &format!("asymmetric dn[{row},{col}]"),
+                dn[row * nc + col],
+                fd,
+                1e-7,
+                1e-7,
+            );
+        }
+    }
+
+    // Also verify real_to_apparent_differentials preserves row/column order on an asymmetric matrix
+    let diff = app
+        .real_to_apparent_differentials(None, None, None, Some(&dln_r))
+        .unwrap();
+    let f_nn = diff.f_nn.unwrap();
+    assert_close(
+        "asymmetric F_nn[NaCl, KCl]",
+        f_nn[na * nc + k],
+        0.7,
+        1e-14,
+        1e-14,
+    );
+    assert_close(
+        "asymmetric F_nn[KCl, NaCl]",
+        f_nn[k * nc + na],
+        0.0,
+        1e-14,
+        1e-14,
     );
 }

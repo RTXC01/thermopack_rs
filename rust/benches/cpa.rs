@@ -51,6 +51,26 @@ fn main() {
         st.pressure * 1e-6 + st.ln_phi[0] + st.cp_total
     });
 
+    let prep_280 = cpa_h2o.prepare(280.0, &[1.0]).unwrap();
+    bench_ns("cpa_h2o_280k_vol_liquid", rounds, 5_000, |_| {
+        black_box(&prep_280)
+            .volume(black_box(5.0e5), Phase::Liquid)
+            .unwrap()
+            * 1e5
+    });
+    bench_ns("cpa_h2o_280k_vol_vapor", rounds, 1_000, |_| {
+        black_box(&prep_280)
+            .volume(black_box(5.0e5), Phase::Vapor)
+            .unwrap()
+            * 1e5
+    });
+    bench_ns("cpa_h2o_280k_vol_min_gibbs", rounds, 1_000, |_| {
+        black_box(&prep_280)
+            .volume(black_box(5.0e5), Phase::MinimumGibbs)
+            .unwrap()
+            * 1e5
+    });
+
     let cpa_bin = Cpa::new(&["H2O", "ETOH"]).unwrap();
     let prep_bin = cpa_bin.prepare(360.0, &[0.4, 0.6]).unwrap();
     bench_ns("cpa_bin_tvn_prepared", rounds, 20_000, |i| {

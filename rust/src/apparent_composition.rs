@@ -150,6 +150,11 @@ impl ApparentComposition {
         }
     }
 
+    #[inline]
+    fn is_identity(&self) -> bool {
+        self.nc == self.nce && self.ncsym == self.nc
+    }
+
     /// Map apparent mole numbers `n` (length `nc`) to real species mole numbers
     /// `ne` (length `nce`), matching `apparent_to_real_mole_numbers`.
     pub fn apparent_to_real_mole_numbers(&self, n: &[f64]) -> Result<Vec<f64>> {
@@ -161,7 +166,7 @@ impl ApparentComposition {
         if n.iter().any(|v| !v.is_finite()) {
             return Err(Error::InvalidInput("finite apparent mole numbers required"));
         }
-        if self.nc == self.nce {
+        if self.is_identity() {
             return Ok(n.to_vec());
         }
         let mut ne = vec![0.0; self.nce];
@@ -185,7 +190,7 @@ impl ApparentComposition {
                 "real derivative vector length must equal nce",
             ));
         }
-        if self.nc == self.nce {
+        if self.is_identity() {
             return Ok(fe_n.to_vec());
         }
         let mut f_n = vec![0.0; self.nc];
@@ -222,7 +227,7 @@ impl ApparentComposition {
                     "real Hessian length must equal nce * nce",
                 ));
             }
-            if self.nc == self.nce {
+            if self.is_identity() {
                 Some(fe_nn.to_vec())
             } else {
                 let mut out = vec![0.0; self.nc * self.nc];
@@ -303,7 +308,7 @@ impl ApparentComposition {
                 "input vector lengths must match apparent/real dimensions",
             ));
         }
-        if self.nc == self.nce {
+        if self.is_identity() {
             if let Some(v) = dlnfug_dt_real
                 && v.len() != self.nce
             {
@@ -457,7 +462,8 @@ impl ApparentComposition {
     /// explicit `log(x_i)` and `log(xe_k)` ideal-dissociation dependence,
     /// matching `getModFugacity(t, p, X, lnfug, sumne)`.
     ///
-    /// Mutates `lnfug` in place and returns `sumne`.
+    /// Validates all salt and ion inputs before mutating `lnfug` in place,
+    /// leaving `lnfug` untouched on error. Returns `sumne`.
     pub fn mod_fugacity(
         &self,
         temperature: f64,
@@ -472,16 +478,20 @@ impl ApparentComposition {
                 "composition and lnfug lengths must equal nc",
             ));
         }
+        if lnfug.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidInput("finite lnfug values required"));
+        }
         let ne = self.apparent_to_real_mole_numbers(x)?;
         let sumne: f64 = ne.iter().copied().sum();
         positive(sumne, "total real moles")?;
+        let mut updates = Vec::with_capacity(self.nc - self.ncsym);
         for i in self.ncsym..self.nc {
             if x[i] <= 0.0 {
                 return Err(Error::InvalidInput(
                     "positive apparent salt mole fraction required for mod_fugacity",
                 ));
             }
-            lnfug[i] += x[i].ln();
+            let mut val = lnfug[i] + x[i].ln();
             for (k, &nek) in ne.iter().enumerate().skip(self.ncsym) {
                 let v_ik = self.v_stoich[i * self.nce + k];
                 if v_ik > 0.0 {
@@ -491,10 +501,17 @@ impl ApparentComposition {
                             "positive real ion mole fraction required for mod_fugacity",
                         ));
                     }
-                    lnfug[i] -= v_ik * xek.ln();
-                    lnfug[i] += v_ik * v_ik.ln();
+                    val -= v_ik * xek.ln();
+                    val += v_ik * v_ik.ln();
                 }
             }
+            if !val.is_finite() {
+                return Err(Error::InvalidInput("non-finite modified fugacity"));
+            }
+            updates.push(val);
+        }
+        for (slot, val) in lnfug[self.ncsym..self.nc].iter_mut().zip(updates) {
+            *slot = val;
         }
         Ok(sumne)
     }

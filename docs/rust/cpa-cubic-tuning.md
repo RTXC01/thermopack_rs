@@ -23,11 +23,21 @@ release hot-path performance of the native Rust ports covering:
   `PreparedCpa` (`pressure_and_derivatives`, `fugacity_coefficients`, `state`,
   `volume`, `saturation_pressure`) with exact analytical derivatives and fixing
   the prior `PreparedCpa::state` `s_total` double-counting of `R ln Z`.
+  `Cpa::with_options` preserves the legacy EOS-agnostic binary parameter lookup,
+  while `Cpa::with_cpa_options` exposes explicit EOS-specific `"CPA-SRK"` /
+  `"CPA-PR"` selection, cubic mixing rules, and Peneloux volume translation
+  (`CpaOptions::volume_translation`, `set_volume_translation_enabled`,
+  `enable_volume_translation`). `PreparedCpa::volume` filters for
+  pressure-closing, mechanically stable roots (`dP/dV < 0`) and returns a sole
+  stable root for `Liquid`, `Vapor`, and `MinimumGibbs`; `PreparedCpa::saturation_pressure`
+  re-prepares whenever its argument differs from the prepared temperature.
 - `Cubic::residual_helmholtz_tv` and `PreparedState::residual_helmholtz_tv_unit`
   provide the complete 10-block reduced residual Helmholtz energy (`F..F_nn`) in
   unit-mole coordinates with exact Euler scaling across all cubic mixing rules,
-  alpha correlations, quantum beta, power-mean `b_exponent`, and volume
-  translation.
+  alpha correlations, quantum beta (carrying the full temperature-dependent
+  covolume jet through UNIFAC/UMR/VTPR attraction and explicitly rejecting
+  variable-beta combinations on HV/NRTL/WS/HVWS), power-mean `b_exponent`, and
+  volume translation.
 - `wong_sandler::hv_wong_sandler_mix` and `hv_wong_sandler_ab_values` implement
   the exact analytic equivalent of Fortran `calc_Q_HVNRTL` without hyperdual
   overhead, and fix pre-existing asymmetric `(tau_ij, alpha_ij)` transpose
@@ -35,8 +45,9 @@ release hot-path performance of the native Rust ports covering:
 - `apparent_composition::ApparentComposition` ports `apparent_constructor`,
   `apparent_to_real_mole_numbers`, `real_to_apparent_diff`,
   `real_to_apparent_differentials`, `TP_lnfug_apparent`, and `getModFugacity`
-  while guarding zero stoichiometry entries so absent salts do not produce `NaN`
-  for present salts.
+  (atomic in-place validation, equal-dimension nonidentity dissociation, and
+  zero-stoichiometry guards so absent salts do not produce `NaN` for present
+  salts).
 
 ## Live exact-source parity & independent qualification
 
@@ -48,7 +59,10 @@ jobs of `.github/workflows/rust.yml`.
 
 - **Committed fixture**: `tests/fixtures/cpa_cubic_tuning.csv` (verified by
   `tools/rust_port/verify_fixtures.py` and `tests/fixtures/cpa_cubic_tuning.metadata.json`).
-- **57 live exact-source cases (1,246 scalar comparisons)** across 8 categories:
+- **57 live exact-source cases (1,246 scalar comparisons)** across 8 categories
+  with pinned unique case IDs, categories, and expected output tags validated
+  independently in both `tests/cpa_cubic_tuning.rs` and
+  `tools/rust_port/validate_cpa_cubic_tuning.py`:
   - `CPA_TVN` (19 cases): pure `H2O` (4C, 2B `SINTEF`, original CS RDF), `MEOH`,
     `ETOH`, `NH3` (`3B-SINTEF`, `4B-SINTEF`), binary `H2O+CO2`/`CO2+H2O`,
     `H2O+ETOH`, `H2O+MEOH` (`Standard` and `Elliot`), `H2O+C1`, `H2O+C3`,
@@ -57,8 +71,12 @@ jobs of `.github/workflows/rust.yml`.
   - `CPA_TP` (10 cases): liquid and vapor `v`, `Z`, `H_res`, `H`, `S_res`, `S`,
     `ln(phi)` with all analytical `(T, P, n)` derivatives and speed of sound,
     including `WSCPA` (`1e-8` rel / `1e-9` abs).
-  - `CUBIC_TVN` (8 cases) & `CUBIC_TP` (4 cases): `UMR`, `VTPR`, `init_VTPR`,
-    and tuned binary/ternary `HVWongSandler` (`1e-10` TVN, `1e-8` TP).
+  - `CUBIC_TVN` (8 cases) & `CUBIC_TP` (4 cases): `MixingRule::Umr` (via
+    `init_cubic(..., mixing='UMR')`), `MixingRule::Vtpr`, `init_vtpr`, and
+    tuned binary/ternary `HVWongSandler` (`1e-10` TVN, `1e-8` TP). Note: live
+    exact-source cases qualify `MixingRule::Umr` directly; `init_umr` /
+    `init_umr_with_refs` are verified independently in Rust because upstream
+    `complexmodelinit::init_UMR` aborts on `"UMR"` alpha lookup.
   - `FIDEL` (4 cases): `fidel_alpha` (`1e-12` rel).
   - `BMIX` (2 cases): `lowcase_bij` and `calc_bmix_cubic` at `s = 4/3` and
     `s = 2.0` (`1e-12` rel).
@@ -76,35 +94,39 @@ jobs of `.github/workflows/rust.yml`.
 - **Independent Rust verification (`tests/cpa_cubic_tuning.rs`)**:
   - Central finite-difference checks of all 10 TVN Helmholtz blocks and Maxwell
     symmetry across CPA (`VdW`, original RDF, `Elliot`, `HV2`, `WS`, `CPA-PR`
-    `HvWongSandler`), `init_vtpr` (`s = 4/3`), `init_umr` (`s = 2.0`), and
-    `QuantumCubic` + `b_exponent = 2.0`, plus `fugacity_derivatives_into`
-    cross-checks against full TP states.
+    `HvWongSandler`, constant and temperature-dependent quadratic volume-shifted
+    CPA), `init_vtpr` (`s = 4/3`, including quantum beta covolume-jet FD
+    closure), `init_umr` (`s = 2.0`), and `QuantumCubic` + `b_exponent = 2.0`,
+    plus `fugacity_derivatives_into` and TP partial-molar vs raw-mole
+    conventions.
+  - Single-root CPA liquid recovery (280 K / 500 kPa pure `H2O` for `Liquid`,
+    `Vapor`, and `MinimumGibbs`) and prepared saturation temperature mismatch
+    re-preparation.
   - Euler homogeneity (`F = sum_i n_i F_n[i] + V F_V`), scaling invariance from
-    `1e-140` to `1e12` mol, and exact zero-mole infinite-dilution `X_k` / `F_n`
-    limits.
-  - Multi-salt absent-ion `ApparentComposition` finite-difference and non-`NaN`
-    checks, `set_unifac_group_interaction`, and `redefine_critical_parameters`.
+    `1e-140` to `1e12` mol (`calc_bmix_cubic` down to `5e-201` mol), and exact
+    zero-mole infinite-dilution `X_k` / `F_n` limits.
+  - Equal-dimension nonidentity dissociation, multi-salt absent-ion non-`NaN`
+    and atomic `mod_fugacity` rollback in `ApparentComposition`; atomic CPA
+    association updates; legacy vs EOS-specific CPA-PR selection; WS dimension
+    and `HvWongSandler` guards; `set_unifac_group_interaction`; rollback-safe
+    `redefine_critical_parameters`; and negative fixture-validator tests.
 
 ## Hot-path release performance (`cargo bench --bench cpa`)
 
-Measured with `cargo bench --bench cpa` (`--release` profile, Windows x86_64).
-Adding an allocation-free scalar cubic pressure jet
-(`PreparedState::residual_helmholtz_pressure_jet_unit`) and reusing Newton
-iterates in `PreparedCpa::volume` reduced `PreparedCpa::pressure_and_derivatives`
-latency by 1.54x (`4.59 us -> 2.98 us`) and `Cpa::state_tp` latency by 1.75x
-(`88.2 us -> 50.3 us`) with bit-identical checksums:
+Directly measured with `cargo bench --bench cpa` (`--release` profile, Windows
+x86_64, 5 rounds per benchmark; checksums emitted directly by `rust/benches/cpa.rs`):
 
-| Benchmark | Median | Min | Max |
-|---|---:|---:|---:|
-| `cpa_h2o_pressure_and_derivs` | 2.98 us | 2.87 us | 3.60 us |
-| `cpa_h2o_state` | 5.22 us | 4.91 us | 6.87 us |
-| `cpa_bin_tvn_prepared` (10-block TVN) | 6.99 us | 6.85 us | 7.10 us |
-| `cpa_bin_state_tp` (root + full TP derivs) | 50.29 us | 45.46 us | 63.82 us |
-| `cpa_hv2_tvn_prepared` | 6.88 us | 6.73 us | 7.03 us |
-| `cubic_hvws_prepare_tvn` (analytic Q) | 2.23 us | 1.42 us | 2.27 us |
-| `cubic_vtpr_prepare_tvn` (`s = 4/3`) | 3.87 us | 3.69 us | 4.32 us |
-| `cubic_umr_prepare_tvn` (`s = 2.0`) | 3.74 us | 3.50 us | 3.85 us |
-| `apparent_tp_lnfug_3x5` | 0.28 us | 0.26 us | 0.29 us |
+| Benchmark | Median | Min | Max | Raw Checksum |
+|---|---:|---:|---:|---:|
+| `cpa_h2o_pressure_and_derivs` | 4.77 us | 3.94 us | 5.44 us | `5.054958e5` |
+| `cpa_h2o_state` | 7.17 us | 6.79 us | 8.79 us | `3.781296e6` |
+| `cpa_bin_tvn_prepared` (10-block TVN) | 11.55 us | 11.14 us | 12.77 us | `-1.025117e5` |
+| `cpa_bin_state_tp` (root + full TP derivs) | 80.16 us | 72.72 us | 81.79 us | `1.412377e5` |
+| `cpa_hv2_tvn_prepared` | 11.82 us | 11.26 us | 13.11 us | `-1.959235e6` |
+| `cubic_hvws_prepare_tvn` (analytic Q) | 2.79 us | 2.21 us | 2.98 us | `-1.180066e4` |
+| `cubic_vtpr_prepare_tvn` (`s = 4/3`) | 6.03 us | 5.82 us | 7.35 us | `-4.150228e4` |
+| `cubic_umr_prepare_tvn` (`s = 2.0`) | 7.70 us | 7.06 us | 7.91 us | `-2.464302e4` |
+| `apparent_tp_lnfug_3x5` | 0.54 us | 0.38 us | 0.55 us | `1.792586e5` |
 
 ## Remaining gaps outside this PR
 

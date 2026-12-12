@@ -23,7 +23,7 @@ def _fmt_vec(vals):
 def cases():
     """Yield (case_id, mode, expected_count, stdin_text) tuples."""
 
-    def cpa_tvn(cid, comps, eos, mix, ref, variant, t, v, moles, extra=None):
+    def cpa_tvn(cid, comps, eos, mix, ref, variant, t, v, moles, ns, extra=None):
         nc = len(moles)
         lines = [
             "CPA_TVN",
@@ -38,7 +38,7 @@ def cases():
         ]
         if extra is not None:
             lines.append(_fmt_vec(extra))
-        return (cid, "CPA_TVN", None, "\n".join(lines) + "\n")
+        return (cid, "CPA_TVN", 6 + 3 * nc + nc * nc + ns, "\n".join(lines) + "\n")
 
     def cpa_tp(cid, comps, eos, mix, ref, variant, phase, t, p, moles, extra=None):
         nc = len(moles)
@@ -92,36 +92,36 @@ def cases():
         return (cid, "CUBIC_TP", 17 + 8 * nc + nc * nc, "\n".join(lines) + "\n")
 
     # ---- 1. CPA TVN 10-block Helmholtz + X_k ----
-    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|DEFAULT|default|320|2.2e-5|1.0", "H2O", "SRK", "Classic", "DEFAULT", "default", 320.0, 2.2e-5, [1.0])
-    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|DEFAULT|default|450|2.5e-3|1.4", "H2O", "SRK", "Classic", "DEFAULT", "default", 450.0, 2.5e-3, [1.4])
-    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|DEFAULT|orig_rdf|350|2.5e-5|1.1", "H2O", "SRK", "Classic", "DEFAULT", "orig_rdf", 350.0, 2.5e-5, [1.1])
-    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|SINTEF|default|360|3.0e-5|1.0", "H2O", "SRK", "Classic", "SINTEF", "default", 360.0, 3.0e-5, [1.0])
-    yield cpa_tvn("cpa_tvn|MEOH|SRK|VDW|DEFAULT|default|330|4.5e-5|1.2", "MEOH", "SRK", "Classic", "DEFAULT", "default", 330.0, 4.5e-5, [1.2])
-    yield cpa_tvn("cpa_tvn|ETOH|SRK|VDW|DEFAULT|default|360|7.5e-5|1.0", "ETOH", "SRK", "Classic", "DEFAULT", "default", 360.0, 7.5e-5, [1.0])
-    yield cpa_tvn("cpa_tvn|NH3|SRK|VDW|3B-SINTEF|default|310|3.5e-5|1.0", "NH3", "SRK", "Classic", "3B-SINTEF", "default", 310.0, 3.5e-5, [1.0])
-    yield cpa_tvn("cpa_tvn|NH3|SRK|VDW|4B-SINTEF|default|310|3.5e-5|1.0", "NH3", "SRK", "Classic", "4B-SINTEF", "default", 310.0, 3.5e-5, [1.0])
-    yield cpa_tvn("cpa_tvn|H2O,CO2|SRK|VDW|DEFAULT|default|350|1.2e-4|0.7,0.5", "H2O,CO2", "SRK", "Classic", "DEFAULT", "default", 350.0, 1.2e-4, [0.7, 0.5])
-    yield cpa_tvn("cpa_tvn|CO2,H2O|SRK|VDW|DEFAULT|default|350|1.2e-4|0.5,0.7", "CO2,H2O", "SRK", "Classic", "DEFAULT", "default", 350.0, 1.2e-4, [0.5, 0.7])
-    yield cpa_tvn("cpa_tvn|H2O,ETOH|SRK|VDW|DEFAULT|default|360|6.0e-5|0.4,0.6", "H2O,ETOH", "SRK", "Classic", "DEFAULT", "default", 360.0, 6.0e-5, [0.4, 0.6])
-    yield cpa_tvn("cpa_tvn|H2O,MEOH|SRK|VDW|DEFAULT|default|340|4.0e-5|0.55,0.65", "H2O,MEOH", "SRK", "Classic", "DEFAULT", "default", 340.0, 4.0e-5, [0.55, 0.65])
-    yield cpa_tvn("cpa_tvn|H2O,MEOH|SRK|VDW|DEFAULT|elliot|340|4.0e-5|0.55,0.65", "H2O,MEOH", "SRK", "Classic", "DEFAULT", "elliot", 340.0, 4.0e-5, [0.55, 0.65])
-    yield cpa_tvn("cpa_tvn|H2O,C1|SRK|VDW|DEFAULT|default|380|2.0e-4|0.6,0.4", "H2O,C1", "SRK", "Classic", "DEFAULT", "default", 380.0, 2.0e-4, [0.6, 0.4])
-    yield cpa_tvn("cpa_tvn|H2O,C3|SRK|VDW|DEFAULT|default|370|1.5e-4|0.5,0.5", "H2O,C3", "SRK", "Classic", "DEFAULT", "default", 370.0, 1.5e-4, [0.5, 0.5])
-    yield cpa_tvn("cpa_tvn|H2O,MEOH,C1|SRK|VDW|DEFAULT|default|390|2.5e-4|0.8,0.5,0.3", "H2O,MEOH,C1", "SRK", "Classic", "DEFAULT", "default", 390.0, 2.5e-4, [0.8, 0.5, 0.3])
+    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|DEFAULT|default|320|2.2e-5|1.0", "H2O", "SRK", "Classic", "DEFAULT", "default", 320.0, 2.2e-5, [1.0], 4)
+    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|DEFAULT|default|450|2.5e-3|1.4", "H2O", "SRK", "Classic", "DEFAULT", "default", 450.0, 2.5e-3, [1.4], 4)
+    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|DEFAULT|orig_rdf|350|2.5e-5|1.1", "H2O", "SRK", "Classic", "DEFAULT", "orig_rdf", 350.0, 2.5e-5, [1.1], 4)
+    yield cpa_tvn("cpa_tvn|H2O|SRK|VDW|SINTEF|default|360|3.0e-5|1.0", "H2O", "SRK", "Classic", "SINTEF", "default", 360.0, 3.0e-5, [1.0], 2)
+    yield cpa_tvn("cpa_tvn|MEOH|SRK|VDW|DEFAULT|default|330|4.5e-5|1.2", "MEOH", "SRK", "Classic", "DEFAULT", "default", 330.0, 4.5e-5, [1.2], 2)
+    yield cpa_tvn("cpa_tvn|ETOH|SRK|VDW|DEFAULT|default|360|7.5e-5|1.0", "ETOH", "SRK", "Classic", "DEFAULT", "default", 360.0, 7.5e-5, [1.0], 2)
+    yield cpa_tvn("cpa_tvn|NH3|SRK|VDW|3B-SINTEF|default|310|3.5e-5|1.0", "NH3", "SRK", "Classic", "3B-SINTEF", "default", 310.0, 3.5e-5, [1.0], 3)
+    yield cpa_tvn("cpa_tvn|NH3|SRK|VDW|4B-SINTEF|default|310|3.5e-5|1.0", "NH3", "SRK", "Classic", "4B-SINTEF", "default", 310.0, 3.5e-5, [1.0], 4)
+    yield cpa_tvn("cpa_tvn|H2O,CO2|SRK|VDW|DEFAULT|default|350|1.2e-4|0.7,0.5", "H2O,CO2", "SRK", "Classic", "DEFAULT", "default", 350.0, 1.2e-4, [0.7, 0.5], 4)
+    yield cpa_tvn("cpa_tvn|CO2,H2O|SRK|VDW|DEFAULT|default|350|1.2e-4|0.5,0.7", "CO2,H2O", "SRK", "Classic", "DEFAULT", "default", 350.0, 1.2e-4, [0.5, 0.7], 4)
+    yield cpa_tvn("cpa_tvn|H2O,ETOH|SRK|VDW|DEFAULT|default|360|6.0e-5|0.4,0.6", "H2O,ETOH", "SRK", "Classic", "DEFAULT", "default", 360.0, 6.0e-5, [0.4, 0.6], 6)
+    yield cpa_tvn("cpa_tvn|H2O,MEOH|SRK|VDW|DEFAULT|default|340|4.0e-5|0.55,0.65", "H2O,MEOH", "SRK", "Classic", "DEFAULT", "default", 340.0, 4.0e-5, [0.55, 0.65], 6)
+    yield cpa_tvn("cpa_tvn|H2O,MEOH|SRK|VDW|DEFAULT|elliot|340|4.0e-5|0.55,0.65", "H2O,MEOH", "SRK", "Classic", "DEFAULT", "elliot", 340.0, 4.0e-5, [0.55, 0.65], 6)
+    yield cpa_tvn("cpa_tvn|H2O,C1|SRK|VDW|DEFAULT|default|380|2.0e-4|0.6,0.4", "H2O,C1", "SRK", "Classic", "DEFAULT", "default", 380.0, 2.0e-4, [0.6, 0.4], 4)
+    yield cpa_tvn("cpa_tvn|H2O,C3|SRK|VDW|DEFAULT|default|370|1.5e-4|0.5,0.5", "H2O,C3", "SRK", "Classic", "DEFAULT", "default", 370.0, 1.5e-4, [0.5, 0.5], 4)
+    yield cpa_tvn("cpa_tvn|H2O,MEOH,C1|SRK|VDW|DEFAULT|default|390|2.5e-4|0.8,0.5,0.3", "H2O,MEOH,C1", "SRK", "Classic", "DEFAULT", "default", 390.0, 2.5e-4, [0.8, 0.5, 0.3], 6)
     # CPA mixing rules: HV1, HV2, WSCPA
     yield cpa_tvn(
         "cpa_tvn|H2O,MEOH|SRK|HV1|DEFAULT|hv1_tuned|350|4.2e-5|0.5,0.5",
-        "H2O,MEOH", "SRK", "Classic", "DEFAULT", "hv1_tuned", 350.0, 4.2e-5, [0.5, 0.5],
+        "H2O,MEOH", "SRK", "Classic", "DEFAULT", "hv1_tuned", 350.0, 4.2e-5, [0.5, 0.5], 6,
         extra=[0.25, 0.25, 180.0, -90.0, 0.12, -0.08, 0.0, 0.0],
     )
     yield cpa_tvn(
         "cpa_tvn|H2O,MEOH|SRK|HV2|DEFAULT|hv2_tuned|350|4.2e-5|0.5,0.5",
-        "H2O,MEOH", "SRK", "Classic", "DEFAULT", "hv2_tuned", 350.0, 4.2e-5, [0.5, 0.5],
+        "H2O,MEOH", "SRK", "Classic", "DEFAULT", "hv2_tuned", 350.0, 4.2e-5, [0.5, 0.5], 6,
         extra=[0.25, 0.30, 180.0, -90.0, 0.12, -0.08, 4.0e-4, -3.0e-4],
     )
     yield cpa_tvn(
         "cpa_tvn|H2O,CO2|SRK|WS|DEFAULT|ws_tuned|380|1.8e-4|0.6,0.4",
-        "H2O,CO2", "SRK", "WS", "DEFAULT", "ws_tuned", 380.0, 1.8e-4, [0.6, 0.4],
+        "H2O,CO2", "SRK", "WS", "DEFAULT", "ws_tuned", 380.0, 1.8e-4, [0.6, 0.4], 4,
         extra=[0.3, 0.3, 0.08, 0.08, 0.22, -0.14],
     )
 
@@ -412,15 +412,66 @@ def verify_upstream_defects(exe: Path, env: dict) -> None:
     print("Confirmed all 7 live upstream Fortran defects (init_umr, cpa_hv1/2_init, cpa_setkij/lijandji, vtpr_bmix, apparent_nan, scheme_1ea)")
 
 
+EXPECTED_TAG_BY_CATEGORY = {
+    "CPA_TVN": "TVN",
+    "CPA_TP": "TP",
+    "CUBIC_TVN": "TVN",
+    "CUBIC_TP": "TP",
+    "FIDEL": "FIDEL",
+    "BMIX": "BMIX",
+    "APPARENT": "APPARENT",
+    "TUNING": "TUNING",
+}
+
+RECOGNIZED_TAGS = ("TVN ", "TP ", "FIDEL ", "BMIX ", "APPARENT ", "TUNING ")
+
+
+def validate_case_definitions(all_cases: list[tuple[str, str, int, str]]) -> None:
+    """Enforce strictly unique case IDs and known categories."""
+    seen: set[str] = set()
+    for cid, category, expected_count, _ in all_cases:
+        if category not in EXPECTED_TAG_BY_CATEGORY:
+            raise ValueError(f"Unknown category {category!r} for case {cid!r}")
+        if cid in seen:
+            raise ValueError(f"Duplicate case_id {cid!r}")
+        seen.add(cid)
+        if expected_count <= 0:
+            raise ValueError(f"Expected positive output count for {cid!r}, got {expected_count}")
+
+
+def extract_live_case_row(
+    cid: str,
+    category: str,
+    expected_count: int,
+    stdout: str,
+) -> tuple[str, list[str]]:
+    """Extract and validate a single live Fortran probe output row with exact expected tag."""
+    if category not in EXPECTED_TAG_BY_CATEGORY:
+        raise ValueError(f"Unknown category {category!r} for case {cid!r}")
+    expected_tag = EXPECTED_TAG_BY_CATEGORY[category]
+    matched = [s.split() for s in stdout.splitlines() if s.startswith(RECOGNIZED_TAGS)]
+    if len(matched) != 1:
+        raise ValueError(f"{cid}: expected exactly 1 output row, got {len(matched)}: {matched!r}")
+    tag = matched[0][0]
+    if tag != expected_tag:
+        raise ValueError(f"{cid}: expected tag {expected_tag!r} for category {category!r}, got {tag!r}")
+    values = matched[0][1:]
+    if len(values) != expected_count:
+        raise ValueError((cid, tag, len(values), expected_count, values))
+    if not all(math.isfinite(float(v)) for v in values):
+        raise ValueError((cid, tag, "non-finite", values))
+    return tag, values
+
+
 def self_test_defect_checks() -> None:
-    """Verify defect parsers reject malformed, NaN, and corrected outputs even under python -O."""
+    """Verify defect and live-row parsers reject malformed, wrong-tag, duplicate, NaN, and corrected outputs even under python -O."""
 
     def must_reject(fn, *args):
         try:
             fn(*args)
         except (ValueError, RuntimeError):
             return
-        raise RuntimeError(f"Defect check {fn.__name__} unexpectedly accepted {args!r}")
+        raise RuntimeError(f"Validator {fn.__name__} unexpectedly accepted {args!r}")
 
     must_reject(verify_defect_init_umr_result, 0, "unknown alpha corr name", "")
     must_reject(verify_defect_init_umr_result, 1, "other error", "")
@@ -454,7 +505,21 @@ def self_test_defect_checks() -> None:
     must_reject(verify_defect_scheme_1ea_output, "DEFECT_1EA 1 2 1 2\n")
     verify_defect_scheme_1ea_output("DEFECT_1EA 2 2 1 2\n")
 
-    print("Self-test passed for all 8 defect validators")
+    # Live case-list uniqueness & exact tag extraction negative tests
+    all_cases = list(cases())
+    validate_case_definitions(all_cases)
+    must_reject(validate_case_definitions, [all_cases[0], all_cases[0]])
+    must_reject(validate_case_definitions, [("dup|bad_cat", "UNKNOWN", 1, "")])
+    must_reject(extract_live_case_row, "c1", "CPA_TVN", 2, "TP 1.0 2.0\n")
+    must_reject(extract_live_case_row, "c1", "CPA_TVN", 2, "TVN 1.0 2.0\nTVN 1.0 2.0\n")
+    must_reject(extract_live_case_row, "c1", "CPA_TVN", 2, "noise only\n")
+    must_reject(extract_live_case_row, "c1", "CPA_TVN", 2, "TVN 1.0\n")
+    must_reject(extract_live_case_row, "c1", "CPA_TVN", 2, "TVN 1.0 NaN\n")
+    tag, vals = extract_live_case_row("c1", "CPA_TVN", 2, "TVN 1.0 2.0\n")
+    if tag != "TVN" or vals != ["1.0", "2.0"]:
+        raise RuntimeError(f"Unexpected live row parse: {(tag, vals)!r}")
+
+    print("Self-test passed for all 8 defect validators and live row/tag checks")
 
 
 def main():
@@ -475,6 +540,7 @@ def main():
     lib = ref / ("thermopack.dll" if os.name == "nt" else "libthermopack.so")
     flags = [] if os.name == "nt" else ["-Wl,-rpath," + str(ref)]
     all_cases = list(cases())
+    validate_case_definitions(all_cases)
 
     with tempfile.TemporaryDirectory(dir=ref) as tmp:
         exe = Path(tmp) / ("cpa_cubic_tuning_probe.exe" if os.name == "nt" else "cpa_cubic_tuning_probe")
@@ -492,19 +558,7 @@ def main():
                 proc = subprocess.run([exe], input=stdin, text=True, env=env, capture_output=True, timeout=30)
                 if proc.returncode:
                     raise RuntimeError((cid, proc.stdout, proc.stderr))
-                matched = [
-                    s.split()
-                    for s in proc.stdout.splitlines()
-                    if s.startswith(("TVN ", "TP ", "FIDEL ", "BMIX ", "APPARENT ", "TUNING "))
-                ]
-                if len(matched) != 1:
-                    raise RuntimeError((cid, proc.stdout, proc.stderr))
-                tag = matched[0][0]
-                values = matched[0][1:]
-                if expected_count is not None and len(values) != expected_count:
-                    raise ValueError((cid, tag, len(values), expected_count, values))
-                if not all(math.isfinite(float(v)) for v in values):
-                    raise ValueError((cid, tag, "non-finite", values))
+                tag, values = extract_live_case_row(cid, category, expected_count, proc.stdout)
                 writer.writerow([cid, category, tag, ",".join(values)])
 
         env["CPA_CUBIC_TUNING_FIXTURE"] = str(live)

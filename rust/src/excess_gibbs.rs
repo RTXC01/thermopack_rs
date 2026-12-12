@@ -342,7 +342,8 @@ pub fn excess_gibbs_cubic_mix(
 }
 
 /// GE cubic coefficients with explicit first/second extensive covolume
-/// derivatives. The ordinary linear-covolume entry point is retained above.
+/// derivatives (constant pure covolumes). The ordinary linear-covolume entry
+/// point is retained above.
 #[allow(clippy::too_many_arguments)]
 pub fn excess_gibbs_cubic_mix_with_covolume(
     ge_mix: &ExcessGibbsMixture,
@@ -357,10 +358,74 @@ pub fn excess_gibbs_cubic_mix_with_covolume(
     b_partial: &[f64],
     b_second: &[f64],
 ) -> Result<ExcessGibbsCubicJet> {
+    let zeros = vec![0.0; ge_mix.nc];
+    excess_gibbs_cubic_mix_with_covolume_jet(
+        ge_mix,
+        kind,
+        temperature,
+        mole_fractions,
+        b_pure,
+        &zeros,
+        &zeros,
+        a_pure,
+        da_dt_pure,
+        d2a_dt2_pure,
+        b_mix,
+        0.0,
+        0.0,
+        b_partial,
+        &zeros,
+        b_second,
+    )
+}
+
+/// GE cubic coefficients carrying the full temperature- and composition-dependent
+/// covolume jet `(b_pure, b_pure_t, b_pure_tt, b_mix, b_t, b_tt, b_partial, b_partial_t, b_second)`.
+#[allow(clippy::too_many_arguments)]
+pub fn excess_gibbs_cubic_mix_with_covolume_jet(
+    ge_mix: &ExcessGibbsMixture,
+    kind: crate::cubic::CubicKind,
+    temperature: f64,
+    mole_fractions: &[f64],
+    b_pure: &[f64],
+    b_pure_t: &[f64],
+    b_pure_tt: &[f64],
+    a_pure: &[f64],
+    da_dt_pure: &[f64],
+    d2a_dt2_pure: &[f64],
+    b_mix: f64,
+    b_t: f64,
+    b_tt: f64,
+    b_partial: &[f64],
+    b_partial_t: &[f64],
+    b_second: &[f64],
+) -> Result<ExcessGibbsCubicJet> {
     let nc = ge_mix.nc;
-    if nc == 0 || mole_fractions.len() != nc || b_partial.len() != nc || b_second.len() != nc * nc {
+    if nc == 0
+        || mole_fractions.len() != nc
+        || b_pure.len() != nc
+        || b_pure_t.len() != nc
+        || b_pure_tt.len() != nc
+        || a_pure.len() != nc
+        || da_dt_pure.len() != nc
+        || d2a_dt2_pure.len() != nc
+        || b_partial.len() != nc
+        || b_partial_t.len() != nc
+        || b_second.len() != nc * nc
+    {
         return Err(Error::InvalidInput(
             "component count mismatch in ExcessGibbs",
+        ));
+    }
+
+    let has_temp_covol = b_t != 0.0
+        || b_tt != 0.0
+        || b_pure_t.iter().any(|&v| v != 0.0)
+        || b_pure_tt.iter().any(|&v| v != 0.0)
+        || b_partial_t.iter().any(|&v| v != 0.0);
+    if has_temp_covol && !ge_mix.mrule.is_unifac() {
+        return Err(Error::Unsupported(
+            "temperature-dependent covolume beta is not supported with Huron-Vidal or NRTL mixing",
         ));
     }
 
@@ -408,46 +473,55 @@ pub fn excess_gibbs_cubic_mix_with_covolume(
     let d2g_ex_dni_dt = kernel.d2g_dn_dt;
     let g_second = kernel.d2g_dn_dn;
 
-    // Combine with cubic covolume B = b_mix to obtain a_mix and derivatives
-    let mut sum_aa_b = 0.0;
-    let mut sum_da_b = 0.0;
-    let mut sum_d2a_b = 0.0;
+    // Combine A = B(T, n) * S(T, n) where S = sum_i n_i (a_i(T)/b_i(T)) - G^E / lambda_ge.
+    let mut q = Vec::with_capacity(nc);
+    let mut q_t = Vec::with_capacity(nc);
+    let mut sum_q = 0.0;
+    let mut sum_qt = 0.0;
+    let mut sum_qtt = 0.0;
 
     for i in 0..nc {
         let bi = b_pure[i];
+        let bit = b_pure_t[i];
+        let bitt = b_pure_tt[i];
+        let qi = a_pure[i] / bi;
+        let qit = (da_dt_pure[i] - qi * bit) / bi;
+        let qitt = (d2a_dt2_pure[i] - 2.0 * qit * bit - qi * bitt) / bi;
         let zi = mole_fractions[i];
-        sum_aa_b += zi * a_pure[i] / bi;
-        sum_da_b += zi * da_dt_pure[i] / bi;
-        sum_d2a_b += zi * d2a_dt2_pure[i] / bi;
+        q.push(qi);
+        q_t.push(qit);
+        sum_q += zi * qi;
+        sum_qt += zi * qit;
+        sum_qtt += zi * qitt;
     }
 
-    let a_mix = b_mix * (sum_aa_b - g_ex / lambda_ge);
-    let da_dt = b_mix * (sum_da_b - dg_ex_dt / lambda_ge);
-    let d2a_dt2 = b_mix * (sum_d2a_b - d2g_ex_dt2 / lambda_ge);
+    let inv_lambda = 1.0 / lambda_ge;
+    let s_val = sum_q - g_ex * inv_lambda;
+    let s_t = sum_qt - dg_ex_dt * inv_lambda;
+    let s_tt = sum_qtt - d2g_ex_dt2 * inv_lambda;
 
+    let a_mix = b_mix * s_val;
+    let da_dt = b_t * s_val + b_mix * s_t;
+    let d2a_dt2 = b_tt * s_val + 2.0 * b_t * s_t + b_mix * s_tt;
+
+    let mut s_i = Vec::with_capacity(nc);
     let mut da_dni = Vec::with_capacity(nc);
     let mut d2a_dnid_t = Vec::with_capacity(nc);
 
     for i in 0..nc {
-        let bi = b_pure[i];
-        // ai = (bi / B) * A + B * (a_i / b_i - dGex/dni / lambda_ge)
-        let ai =
-            (b_partial[i] / b_mix) * a_mix + b_mix * (a_pure[i] / bi - dg_ex_dni[i] / lambda_ge);
-        let ait = (b_partial[i] / b_mix) * da_dt
-            + b_mix * (da_dt_pure[i] / bi - d2g_ex_dni_dt[i] / lambda_ge);
-        da_dni.push(ai);
-        d2a_dnid_t.push(ait);
+        let si = q[i] - dg_ex_dni[i] * inv_lambda;
+        let sit = q_t[i] - d2g_ex_dni_dt[i] * inv_lambda;
+        s_i.push(si);
+        da_dni.push(b_partial[i] * s_val + b_mix * si);
+        d2a_dnid_t.push(b_partial_t[i] * s_val + b_partial[i] * s_t + b_t * si + b_mix * sit);
     }
 
-    let mut d2a_dn_dn = vec![0.; nc * nc];
+    let mut d2a_dn_dn = vec![0.0; nc * nc];
     for i in 0..nc {
         for j in 0..nc {
-            d2a_dn_dn[i * nc + j] = (b_second[i * nc + j] * a_mix
-                + b_partial[j] * da_dni[i]
-                + b_partial[i] * da_dni[j])
-                / b_mix
-                - 2. * b_partial[i] * b_partial[j] * a_mix / (b_mix * b_mix)
-                - b_mix * g_second[i * nc + j] / lambda_ge;
+            d2a_dn_dn[i * nc + j] =
+                b_second[i * nc + j] * s_val + b_partial[i] * s_i[j] + b_partial[j] * s_i[i]
+                    - b_mix * g_second[i * nc + j] * inv_lambda;
         }
     }
     Ok(ExcessGibbsCubicJet {

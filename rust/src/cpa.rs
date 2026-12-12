@@ -17,7 +17,8 @@ use crate::association::{
 };
 use crate::component::component;
 use crate::cpa_data::{
-    AssocScheme, lookup_cpa_binary_for_eos, lookup_cpa_pure, lookup_cpa_pure_for_eos,
+    AssocScheme, lookup_cpa_binary, lookup_cpa_binary_for_eos, lookup_cpa_pure,
+    lookup_cpa_pure_for_eos,
 };
 use crate::cubic::{Cubic, CubicHelmholtz, CubicKind, Phase, PreparedState};
 use crate::error::{Error, Result, positive};
@@ -75,6 +76,8 @@ pub struct CpaOptions<'a> {
     pub simplified_rdf: Option<bool>,
     /// Combining rule for cross-association strength `Delta` (`Standard` or `Elliot`).
     pub delta_comb_rule: DeltaCombRule,
+    /// Enable Peneloux volume translation using `parameter_reference` (`"DEFAULT"` if `None`).
+    pub volume_translation: bool,
     /// Optional initial Wong-Sandler binary interaction parameters.
     pub wong_sandler: Option<&'a WongSandlerData>,
 }
@@ -88,6 +91,7 @@ impl Default for CpaOptions<'_> {
             parameter_reference: None,
             simplified_rdf: None,
             delta_comb_rule: DeltaCombRule::Standard,
+            volume_translation: false,
             wong_sandler: None,
         }
     }
@@ -211,25 +215,56 @@ pub struct CpaHelmholtz {
 }
 
 /// Scalar thermodynamic quantity and its analytical `(T, P, n)` derivatives.
+///
+/// The mole-derivative convention of `dn` depends on the quantity in [`CpaTpState`]:
+/// - For molar properties (`specific_volume`, `residual_enthalpy`, `enthalpy`,
+///   `residual_entropy`, `entropy`, `residual_gibbs`), `value` is molar (`[X/mol]`)
+///   and `dn[i]` is the **partial molar** derivative `d(N * M) / dn_i` at constant
+///   `(T, P, n_{j != i})`, matching ThermoPack Fortran `specificVolume`, `enthalpy`,
+///   `entropy`, and `gibbs`.
+/// - For `compressibility_factor`, `value` is dimensionless `Z` and `dn[i]` is the
+///   raw mole derivative `dZ / dn_i` at the supplied total moles `N = sum(moles)`
+///   (homogeneous of degree `-1` in `n`), matching ThermoPack Fortran `zfac`.
 #[derive(Debug, Clone)]
 pub struct CpaDerivatives {
+    /// Property value (molar `[X/mol]` or dimensionless `Z`).
     pub value: f64,
+    /// Temperature derivative at constant `(P, n)`.
     pub dt: f64,
+    /// Pressure derivative at constant `(T, n)`.
     pub dp: f64,
+    /// Composition derivative vector at constant `(T, P)`: partial molar
+    /// `d(N * M)/dn_i` for `specific_volume`, `H`, `S`, `G`, and raw mole
+    /// derivative `dZ/dn_i` (at total moles `N`) for `compressibility_factor`.
     pub dn: Vec<f64>,
 }
 
 /// Fugacity coefficients `ln(phi_i)` and their analytical `(T, P, n)` derivatives.
 #[derive(Debug, Clone)]
 pub struct CpaFugacityDerivatives {
+    /// Natural logarithms of component fugacity coefficients `ln(phi_i)`.
     pub ln_phi: Vec<f64>,
+    /// Temperature derivatives `d(ln phi_i) / dT` at constant `(P, n)` (`[1/K]`).
     pub dt: Vec<f64>,
+    /// Pressure derivatives `d(ln phi_i) / dP` at constant `(T, n)` (`[1/Pa]`).
     pub dp: Vec<f64>,
-    /// Row-major `nc * nc` matrix `d(ln phi_i) / dn_j`.
+    /// Row-major `nc * nc` matrix of raw mole-number derivatives
+    /// `d(ln phi_i) / dn_j` at constant `(T, P)` and supplied total moles
+    /// `N = sum(moles)` (`[1/mol]`, homogeneous of degree `-1` in `n`), matching
+    /// ThermoPack Fortran `thermo`.
     pub dn: Vec<f64>,
 }
 
 /// Complete TP thermodynamic state with analytical `(T, P, n)` derivatives.
+///
+/// Mole-derivative conventions match ThermoPack Fortran and `SaftVrMieTpState`:
+/// - `specific_volume.dn`, `residual_enthalpy.dn`, `enthalpy.dn`,
+///   `residual_entropy.dn`, `entropy.dn`, and `residual_gibbs.dn` are **partial
+///   molar** derivatives `d(N * M) / dn_i` (scale-invariant in `N`), not
+///   derivatives of the molar quantity `M`.
+/// - `compressibility_factor.dn` and `ln_fugacity.dn` are raw mole-number
+///   derivatives `dZ / dn_i` and `d(ln phi_i) / dn_j` evaluated at the supplied
+///   total moles `N = sum(moles)` (scaling as `1 / N`).
 #[derive(Debug, Clone)]
 pub struct CpaTpState {
     pub volume: f64,
@@ -284,23 +319,40 @@ impl Cpa {
     }
 
     /// Create a new CPA model with specified cubic reference and parameter reference.
+    ///
+    /// Preserves the legacy EOS-agnostic binary parameter lookup and arithmetic
+    /// default energy combining rule for backwards compatibility (including
+    /// `CPA-PR` lookups falling back to the first matching binary record). Use
+    /// [`Cpa::with_cpa_options`] for ThermoPack EOS-specific (`"CPA-SRK"` vs
+    /// `"CPA-PR"`) parameter and combining-rule selection.
     pub fn with_options(
         component_names: &[&str],
         cubic_kind: CpaCubicKind,
         preferred_ref: Option<&str>,
     ) -> Result<Self> {
-        Self::with_cpa_options(
+        Self::build(
             component_names,
             CpaOptions {
                 cubic_kind,
                 parameter_reference: preferred_ref,
                 ..Default::default()
             },
+            false,
         )
     }
 
-    /// Create a new CPA model with full cubic mixing, RDF, alpha, and association options.
+    /// Create a new CPA model with full cubic mixing, RDF, alpha, volume
+    /// translation, and association options using EOS-specific (`"CPA-SRK"` /
+    /// `"CPA-PR"`) parameter and combining-rule selection.
     pub fn with_cpa_options(component_names: &[&str], options: CpaOptions<'_>) -> Result<Self> {
+        Self::build(component_names, options, true)
+    }
+
+    fn build(
+        component_names: &[&str],
+        options: CpaOptions<'_>,
+        eos_specific_lookup: bool,
+    ) -> Result<Self> {
         if component_names.is_empty() {
             return Err(Error::InvalidInput("at least one component required"));
         }
@@ -330,6 +382,9 @@ impl Cpa {
             param_ref,
             options.wong_sandler,
         )?;
+        if options.volume_translation {
+            cubic.enable_volume_translation(param_ref)?;
+        }
 
         let mut components = Vec::with_capacity(nc);
         let mut ideal = Vec::with_capacity(nc);
@@ -344,10 +399,13 @@ impl Cpa {
 
             // Follow Fortran `saft_interface.f90` + `cpa_parameters.f90`:
             // components absent from CPA pure DB default to `no_assoc` and standard cubic.
-            // For `CPA-PR`, fallback to EOS-agnostic lookup preserves `Cpa::with_options(..., Pr, ...)`
-            // compatibility when no `CPA-PR` pure rows exist in the upstream database.
-            let rec = lookup_cpa_pure_for_eos(eos_name, name, options.parameter_reference)
-                .or_else(|| lookup_cpa_pure(name, options.parameter_reference));
+            // For `CPA-PR`, fallback to EOS-agnostic lookup when no `CPA-PR` pure rows exist.
+            let rec = if eos_specific_lookup {
+                lookup_cpa_pure_for_eos(eos_name, name, options.parameter_reference)
+                    .or_else(|| lookup_cpa_pure(name, options.parameter_reference))
+            } else {
+                lookup_cpa_pure(name, options.parameter_reference)
+            };
 
             let (scheme, simplified_flag, a0, b, c1, eps, beta) = if let Some(rec) = rec {
                 db_simplified_count += 1;
@@ -401,9 +459,14 @@ impl Cpa {
             .simplified_rdf
             .unwrap_or(db_simplified_count == 0 || db_all_simplified);
 
-        // Default combining rules from `cpa_parameters.f90:245-250`:
-        // CPA-SRK: (AriComb, GeoComb), CPA-PR: (GeoComb, GeoComb).
-        let default_eps_ari = options.cubic_kind == CpaCubicKind::Srk;
+        // Default combining rules:
+        // - EOS-specific (`cpa_parameters.f90:245-250`): CPA-SRK `(AriComb, GeoComb)`, CPA-PR `(GeoComb, GeoComb)`.
+        // - Legacy `with_options`: `(AriComb, GeoComb)` and EOS-agnostic `lookup_cpa_binary`.
+        let default_eps_ari = if eos_specific_lookup {
+            options.cubic_kind == CpaCubicKind::Srk
+        } else {
+            true
+        };
         let mut kij_a = vec![0.0; nc * nc];
         let mut kij_eps = vec![0.0; nc * nc];
         let mut kij_beta = vec![0.0; nc * nc];
@@ -414,9 +477,12 @@ impl Cpa {
             for j in (i + 1)..nc {
                 let ij = i * nc + j;
                 let ji = j * nc + i;
-                if let Some(b_rec) =
+                let b_rec = if eos_specific_lookup {
                     lookup_cpa_binary_for_eos(eos_name, &components[i].name, &components[j].name)
-                {
+                } else {
+                    lookup_cpa_binary(&components[i].name, &components[j].name)
+                };
+                if let Some(b_rec) = b_rec {
                     kij_a[ij] = b_rec.kij_a;
                     kij_a[ji] = b_rec.kij_a;
                     kij_eps[ij] = b_rec.kij_eps;
@@ -461,19 +527,6 @@ impl Cpa {
         })
     }
 
-    fn rebuild_assoc(&mut self) -> Result<()> {
-        self.sites = build_sites(&self.components);
-        self.assoc = build_cpa_assoc(
-            &self.components,
-            &self.eps_comb_arithmetic,
-            &self.beta_comb_arithmetic,
-            &self.kij_eps,
-            &self.kij_beta,
-            self.delta_comb_rule,
-        )?;
-        Ok(())
-    }
-
     /// Number of components.
     #[inline]
     pub fn num_components(&self) -> usize {
@@ -516,10 +569,20 @@ impl Cpa {
         self.simplified_rdf = simplified;
     }
 
-    /// Set the cross-association `Delta` combining rule (`Standard` or `Elliot`).
+    /// Set the cross-association `Delta` combining rule (`Standard` or `Elliot`)
+    /// atomically: on error, the active rule and association parameters remain unchanged.
     pub fn set_delta_comb_rule(&mut self, rule: DeltaCombRule) -> Result<()> {
+        let assoc = build_cpa_assoc(
+            &self.components,
+            &self.eps_comb_arithmetic,
+            &self.beta_comb_arithmetic,
+            &self.kij_eps,
+            &self.kij_beta,
+            rule,
+        )?;
         self.delta_comb_rule = rule;
-        self.rebuild_assoc()
+        self.assoc = assoc;
+        Ok(())
     }
 
     /// Get binary interaction parameter `kij` for pair `(i, j)`.
@@ -563,7 +626,8 @@ impl Cpa {
         self.cubic.set_lij(i, j, val)
     }
 
-    /// Set binary association interaction parameters `(kij_eps, kij_beta)` for pair `(i, j)`.
+    /// Set binary association interaction parameters `(kij_eps, kij_beta)` for pair `(i, j)`
+    /// atomically: on error, the stored matrices and association parameters remain unchanged.
     pub fn set_kij_eps_beta(
         &mut self,
         i: usize,
@@ -580,15 +644,29 @@ impl Cpa {
                 "finite association interaction parameters required",
             ));
         }
-        self.kij_eps[i * nc + j] = kij_eps;
-        self.kij_eps[j * nc + i] = kij_eps;
-        self.kij_beta[i * nc + j] = kij_beta;
-        self.kij_beta[j * nc + i] = kij_beta;
-        self.rebuild_assoc()
+        let mut cand_kij_eps = self.kij_eps.clone();
+        let mut cand_kij_beta = self.kij_beta.clone();
+        cand_kij_eps[i * nc + j] = kij_eps;
+        cand_kij_eps[j * nc + i] = kij_eps;
+        cand_kij_beta[i * nc + j] = kij_beta;
+        cand_kij_beta[j * nc + i] = kij_beta;
+        let assoc = build_cpa_assoc(
+            &self.components,
+            &self.eps_comb_arithmetic,
+            &self.beta_comb_arithmetic,
+            &cand_kij_eps,
+            &cand_kij_beta,
+            self.delta_comb_rule,
+        )?;
+        self.kij_eps = cand_kij_eps;
+        self.kij_beta = cand_kij_beta;
+        self.assoc = assoc;
+        Ok(())
     }
 
     /// Set binary association combining rules (`arithmetic = true` / `geometric = false`)
-    /// for `(eps, beta)` of pair `(i, j)`.
+    /// for `(eps, beta)` of pair `(i, j)` atomically: on error, the stored rules
+    /// and association parameters remain unchanged.
     pub fn set_assoc_comb_rules(
         &mut self,
         i: usize,
@@ -600,11 +678,24 @@ impl Cpa {
         if i >= nc || j >= nc || i == j {
             return Err(Error::InvalidInput("distinct component indices required"));
         }
-        self.eps_comb_arithmetic[i * nc + j] = eps_arithmetic;
-        self.eps_comb_arithmetic[j * nc + i] = eps_arithmetic;
-        self.beta_comb_arithmetic[i * nc + j] = beta_arithmetic;
-        self.beta_comb_arithmetic[j * nc + i] = beta_arithmetic;
-        self.rebuild_assoc()
+        let mut cand_eps_ari = self.eps_comb_arithmetic.clone();
+        let mut cand_beta_ari = self.beta_comb_arithmetic.clone();
+        cand_eps_ari[i * nc + j] = eps_arithmetic;
+        cand_eps_ari[j * nc + i] = eps_arithmetic;
+        cand_beta_ari[i * nc + j] = beta_arithmetic;
+        cand_beta_ari[j * nc + i] = beta_arithmetic;
+        let assoc = build_cpa_assoc(
+            &self.components,
+            &cand_eps_ari,
+            &cand_beta_ari,
+            &self.kij_eps,
+            &self.kij_beta,
+            self.delta_comb_rule,
+        )?;
+        self.eps_comb_arithmetic = cand_eps_ari;
+        self.beta_comb_arithmetic = cand_beta_ari;
+        self.assoc = assoc;
+        Ok(())
     }
 
     /// Retrieve Huron-Vidal binary parameters for pair `(i, j)` (`thermopack_getHVparam`).
@@ -657,12 +748,30 @@ impl Cpa {
         self.cubic.set_beta_corr(i, name, params)
     }
 
+    /// Whether volume translation is currently enabled on the underlying cubic EOS.
+    #[inline]
+    pub fn volume_translation_enabled(&self) -> bool {
+        self.cubic.volume_translation_enabled()
+    }
+
+    /// Enable or disable volume translation on the underlying cubic EOS.
+    pub fn set_volume_translation_enabled(&mut self, enabled: bool) {
+        self.cubic.set_volume_translation_enabled(enabled);
+    }
+
+    /// Load database Peneloux volume translation parameters for `reference` and
+    /// enable volume translation on the underlying cubic EOS.
+    pub fn enable_volume_translation(&mut self, reference: &str) -> Result<()> {
+        self.cubic.enable_volume_translation(reference)
+    }
+
     /// Retrieve volume shift parameters for component `i`.
     pub fn volume_shift_parameters(&self, i: usize) -> Result<VolumeShiftParams> {
         self.cubic.volume_shift_parameters(i)
     }
 
-    /// Set volume shift parameters for component `i`.
+    /// Set volume shift parameters for component `i` without altering the
+    /// enabled flag; call [`Cpa::set_volume_translation_enabled`] to activate.
     pub fn set_volume_shift_parameters(
         &mut self,
         i: usize,
@@ -689,13 +798,18 @@ impl Cpa {
 
     /// Evaluate only the Wertheim TPT1 association 10-block reduced residual
     /// Helmholtz energy `F^assoc(T, V, n)` and derivatives.
+    ///
+    /// When volume translation is enabled, evaluates the association kernel at
+    /// the EOS volume `V_eos = V + C(T, n)` and applies the exact chain-rule
+    /// derivatives of `F^assoc(T, V + C(T, n), n)` so `F^cubic + F^assoc` equals
+    /// `residual_helmholtz_tv`.
     pub fn assoc_residual_helmholtz_tv(
         &self,
         temperature: f64,
         volume: f64,
         moles: &[f64],
     ) -> Result<AssociationHelmholtz> {
-        let (_total, v_unit, composition) =
+        let (total, v_unit, composition) =
             validate_tvn(self.num_components(), temperature, volume, moles)?;
         if !self.assoc.has_sites() {
             let nc = self.num_components();
@@ -713,8 +827,22 @@ impl Cpa {
                 x_k: Vec::new(),
             });
         }
-        let rdf_provider = CpaRdfProvider::new(self, v_unit, &composition)?;
-        association::assoc_helmholtz_all(&self.assoc, &rdf_provider, temperature, volume, moles)
+        let prepared = PreparedCpa::new(self, temperature, &composition)?;
+        let mut h = prepared.assoc_helmholtz_unit(v_unit)?;
+        if total != 1.0 {
+            let inv_n = 1.0 / total;
+            h.f *= total;
+            h.f_t *= total;
+            h.f_tt *= total;
+            h.f_vv *= inv_n;
+            for v in &mut h.f_vn {
+                *v *= inv_n;
+            }
+            for v in &mut h.f_nn {
+                *v *= inv_n;
+            }
+        }
+        Ok(h)
     }
 
     /// Evaluate the complete CPA 10-block reduced residual Helmholtz energy
@@ -771,15 +899,8 @@ impl Cpa {
         if !self.assoc.has_sites() {
             return Ok(Vec::new());
         }
-        let rdf_provider = CpaRdfProvider::new(self, v_unit, &composition)?;
-        association::solve_for_x_k(
-            &self.assoc,
-            &rdf_provider,
-            temperature,
-            v_unit,
-            &composition,
-            None,
-        )
+        let prepared = PreparedCpa::new(self, temperature, &composition)?;
+        prepared.solve_site_fractions(1.0 / v_unit)
     }
 
     /// Solve for molar volume [m^3/mol] at `(T, P, n)` for the requested `phase`.
@@ -1390,14 +1511,26 @@ impl<'a> PreparedCpa<'a> {
     }
 
     #[inline]
-    fn min_molar_volume(&self) -> f64 {
-        let cubic_min = self.cubic_state.covolume();
+    fn eos_min_molar_volume(&self) -> f64 {
+        let cubic_covol = self.cubic_state.eos_covolume();
         let rdf_min = if self.model.simplified_rdf {
             0.475 * self.b_assoc_mix
         } else {
             0.25 * self.b_assoc_mix
         };
-        cubic_min.max(rdf_min)
+        cubic_covol.max(rdf_min)
+    }
+
+    #[inline]
+    fn min_molar_volume(&self) -> f64 {
+        (self.eos_min_molar_volume() - self.cubic_state.volume_shift_c()).max(0.0)
+    }
+
+    #[inline]
+    fn eos_molar_volume(&self, v_unit: f64) -> Result<f64> {
+        let v_eos = v_unit + self.cubic_state.volume_shift_c();
+        positive(v_eos, "EOS molar volume")?;
+        Ok(v_eos)
     }
 
     /// Hard-sphere contact radial distribution function `g(eta)` and its
@@ -1430,16 +1563,55 @@ impl<'a> PreparedCpa<'a> {
         if !self.model.assoc.has_sites() {
             return Ok(Vec::new());
         }
-        let v_unit = 1.0 / rho;
-        let rdf_provider = CpaRdfProvider::new(self.model, v_unit, &self.mole_fractions)?;
+        let v_eos = self.eos_molar_volume(1.0 / rho)?;
+        let rdf_provider = CpaRdfProvider::new(self.model, v_eos, &self.mole_fractions)?;
         association::solve_for_x_k(
             &self.model.assoc,
             &rdf_provider,
             self.temperature,
-            v_unit,
+            v_eos,
             &self.mole_fractions,
             None,
         )
+    }
+
+    fn assoc_helmholtz_unit(&self, v_unit: f64) -> Result<AssociationHelmholtz> {
+        let v_eos = self.eos_molar_volume(v_unit)?;
+        let rdf_provider = CpaRdfProvider::new(self.model, v_eos, &self.mole_fractions)?;
+        let mut assoc = association::assoc_helmholtz_all(
+            &self.model.assoc,
+            &rdf_provider,
+            self.temperature,
+            v_eos,
+            &self.mole_fractions,
+        )?;
+        // Apply Peneloux chain rule for F^assoc(T, V + C(T, n), n) when volume
+        // translation is enabled (matching `src/single_phase.f90:TV_CalcFres` +
+        // `src/volume_shift.f90:vshift_F_terms`; the ideal `N ln(V/(V+C))` piece
+        // is already included in `cubic_state.residual_helmholtz_tv_unit`).
+        if let Some(tr) = self.cubic_state.translation() {
+            let nc = self.model.num_components();
+            let (ct, ctt) = (tr.ct, tr.ctt);
+            let (gv, gtv, gvv) = (assoc.f_v, assoc.f_tv, assoc.f_vv);
+            let gvn = assoc.f_vn.clone();
+            for i in 0..nc {
+                let ci = tr.components[i].value;
+                let cit = tr.components[i].dt;
+                for j in 0..nc {
+                    let cj = tr.components[j].value;
+                    assoc.f_nn[i * nc + j] += gvn[i] * cj + gvn[j] * ci + gvv * ci * cj;
+                }
+                assoc.f_n[i] += gv * ci;
+                assoc.f_vn[i] += gvv * ci;
+                assoc.f_tn[i] += gtv * ci + gvn[i] * ct + gvv * ci * ct + gv * cit;
+            }
+            if ct != 0.0 || ctt != 0.0 {
+                assoc.f_tt += 2.0 * gtv * ct + gvv * ct * ct + gv * ctt;
+                assoc.f_tv += gvv * ct;
+                assoc.f_t += gv * ct;
+            }
+        }
+        Ok(assoc)
     }
 
     /// Evaluate the 10-block reduced residual Helmholtz energy on a unit-mole
@@ -1461,14 +1633,7 @@ impl<'a> PreparedCpa<'a> {
                 x_k: Vec::new(),
             });
         }
-        let rdf_provider = CpaRdfProvider::new(self.model, v_unit, &self.mole_fractions)?;
-        let assoc = association::assoc_helmholtz_all(
-            &self.model.assoc,
-            &rdf_provider,
-            self.temperature,
-            v_unit,
-            &self.mole_fractions,
-        )?;
+        let assoc = self.assoc_helmholtz_unit(v_unit)?;
         let nc = self.model.num_components();
         let mut f_n = cubic.f_n;
         let mut f_tn = cubic.f_tn;
@@ -1504,12 +1669,13 @@ impl<'a> PreparedCpa<'a> {
         let v_unit = 1.0 / rho;
         let cubic = self.cubic_state.residual_helmholtz_tv_unit(v_unit)?;
         let a_assoc = if self.model.assoc.has_sites() {
-            let rdf_provider = CpaRdfProvider::new(self.model, v_unit, &self.mole_fractions)?;
+            let v_eos = self.eos_molar_volume(v_unit)?;
+            let rdf_provider = CpaRdfProvider::new(self.model, v_eos, &self.mole_fractions)?;
             let (f_assoc, _) = association::assoc_helmholtz_value(
                 &self.model.assoc,
                 &rdf_provider,
                 self.temperature,
-                v_unit,
+                v_eos,
                 &self.mole_fractions,
             )?;
             f_assoc
@@ -1531,18 +1697,20 @@ impl<'a> PreparedCpa<'a> {
             .residual_helmholtz_pressure_jet_unit(v_unit)?;
 
         if self.model.assoc.has_sites() {
-            let rdf_provider = CpaRdfProvider::new(self.model, v_unit, &self.mole_fractions)?;
+            let v_eos = self.eos_molar_volume(v_unit)?;
+            let rdf_provider = CpaRdfProvider::new(self.model, v_eos, &self.mole_fractions)?;
             let assoc = association::assoc_helmholtz_pressure_jet(
                 &self.model.assoc,
                 &rdf_provider,
                 t,
-                v_unit,
+                v_eos,
                 &self.mole_fractions,
             )?;
             f += assoc.f;
             f_v += assoc.f_v;
             f_vv += assoc.f_vv;
-            f_tv += assoc.f_tv;
+            let ct = self.cubic_state.translation().map_or(0.0, |tr| tr.ct);
+            f_tv += assoc.f_tv + assoc.f_vv * ct;
         }
 
         let p = rho * rt - rt * f_v;
@@ -1569,16 +1737,23 @@ impl<'a> PreparedCpa<'a> {
         let cubic = self.cubic_state.residual_helmholtz_tv_unit(v_unit)?;
         let mut f_n = cubic.f_n;
         if self.model.assoc.has_sites() {
-            let rdf_provider = CpaRdfProvider::new(self.model, v_unit, &self.mole_fractions)?;
+            let v_eos = self.eos_molar_volume(v_unit)?;
+            let rdf_provider = CpaRdfProvider::new(self.model, v_eos, &self.mole_fractions)?;
             let assoc = association::assoc_helmholtz_first(
                 &self.model.assoc,
                 &rdf_provider,
                 self.temperature,
-                v_unit,
+                v_eos,
                 &self.mole_fractions,
             )?;
-            for (dst, src) in f_n.iter_mut().zip(assoc.f_n.iter()) {
-                *dst += *src;
+            if let Some(tr) = self.cubic_state.translation() {
+                for (i, dst) in f_n.iter_mut().enumerate() {
+                    *dst += assoc.f_n[i] + assoc.f_v * tr.components[i].value;
+                }
+            } else {
+                for (dst, src) in f_n.iter_mut().zip(assoc.f_n.iter()) {
+                    *dst += *src;
+                }
             }
         }
         let ln_z = z.ln();
@@ -1655,24 +1830,43 @@ impl<'a> PreparedCpa<'a> {
     }
 
     /// Single-phase volume root for a specified pressure and phase.
+    ///
+    /// Considers only pressure-closing, mechanically stable roots (`dP/dV < 0`).
+    /// When only one stable root exists at `(T, P, x)` (for example, subcooled
+    /// liquid water at 280 K and 500 kPa), that sole root is returned for
+    /// `Phase::Liquid`, `Phase::Vapor`, and `Phase::MinimumGibbs`.
     pub fn volume(&self, pressure_target: f64, phase: Phase) -> Result<f64> {
         positive(pressure_target, "pressure target")?;
+        let eos_min = self.eos_min_molar_volume();
+        let c_shift = self.cubic_state.volume_shift_c();
         let v_pole = self.min_molar_volume();
-        let v_min = v_pole * (1.0 + 1.0e-7);
+        let v_min = (eos_min * (1.0 + 1.0e-7) - c_shift).max(eos_min * 1.0e-7);
+
+        let is_valid_root = |v: f64, jet: &CpaPressureJet| -> bool {
+            v.is_finite()
+                && v > v_pole
+                && jet.pressure.is_finite()
+                && jet.dp_dv.is_finite()
+                && jet.dp_dv < 0.0
+                && (jet.pressure - pressure_target).abs() <= 1.0e-7 * pressure_target + 1.0e-2
+        };
 
         let solve_from = |mut v: f64, is_liquid: bool| -> Result<f64> {
             let tol = 1.0e-12 * pressure_target + 1.0e-10;
             let mut jet = self.pressure_and_derivatives(1.0 / v)?;
             for _ in 0..100 {
                 let diff = jet.pressure - pressure_target;
-                if diff.abs() <= tol {
+                if diff.abs() <= tol && jet.dp_dv.is_finite() && jet.dp_dv < 0.0 {
                     return Ok(v);
                 }
                 if !jet.dp_dv.is_finite() || jet.dp_dv == 0.0 {
                     break;
                 }
                 let dv = -diff / jet.dp_dv;
-                if dv.abs() <= 1.0e-14 * v && diff.abs() <= 1.0e-9 * pressure_target + 1.0e-6 {
+                if dv.abs() <= 1.0e-14 * v
+                    && diff.abs() <= 1.0e-9 * pressure_target + 1.0e-6
+                    && jet.dp_dv < 0.0
+                {
                     return Ok(v);
                 }
                 let mut step = if is_liquid {
@@ -1700,53 +1894,136 @@ impl<'a> PreparedCpa<'a> {
                     jet = cand_jet;
                 }
             }
-            if (jet.pressure - pressure_target).abs() <= 1.0e-7 * pressure_target + 1.0e-2 {
+            if is_valid_root(v, &jet) {
                 Ok(v)
             } else {
                 Err(Error::NotConverged("CPA volume root"))
             }
         };
 
-        match phase {
-            Phase::Vapor => {
-                let v0 = (RGAS * self.temperature / pressure_target).max(v_min * 2.0);
-                solve_from(v0, false)
-            }
-            Phase::Liquid => {
-                let v0 = (v_pole * 1.12).max(v_min * 1.01);
-                solve_from(v0, true).or_else(|_| {
-                    let v_vap = (RGAS * self.temperature / pressure_target).max(v_min * 2.0);
-                    solve_from(v_vap, false)
-                })
-            }
-            Phase::MinimumGibbs => {
-                let vl = self.volume(pressure_target, Phase::Liquid)?;
-                let vv = self.volume(pressure_target, Phase::Vapor)?;
-                if (vl - vv).abs() < 1.0e-7 * vl {
-                    return Ok(vl);
+        let bracket_root = |prefer_liquid: bool| -> Option<f64> {
+            let v_lo = (eos_min * 1.001 - c_shift).max(v_min);
+            let v_hi =
+                ((RGAS * self.temperature / pressure_target - c_shift).max(v_lo * 100.0)) * 4.0;
+            let ln_lo = v_lo.ln();
+            let ln_hi = v_hi.ln();
+            let steps = 96usize;
+            let mut chosen: Option<(f64, f64)> = None;
+            let mut prev_v = v_lo;
+            let mut prev_f = self
+                .pressure_and_derivatives(1.0 / prev_v)
+                .ok()
+                .map(|j| j.pressure - pressure_target)?;
+            for k in 1..=steps {
+                let frac = k as f64 / steps as f64;
+                let cur_v = (ln_lo + frac * (ln_hi - ln_lo)).exp();
+                let Ok(cur_jet) = self.pressure_and_derivatives(1.0 / cur_v) else {
+                    continue;
+                };
+                let cur_f = cur_jet.pressure - pressure_target;
+                if prev_f.is_finite() && cur_f.is_finite() && prev_f >= 0.0 && cur_f <= 0.0 {
+                    // Downward crossing implies mechanically stable branch (dP/dV < 0).
+                    chosen = Some((prev_v, cur_v));
+                    if prefer_liquid {
+                        break;
+                    }
                 }
-                let st_l = self.state(1.0 / vl)?;
-                let st_v = self.state(1.0 / vv)?;
-                if st_l.g_residual <= st_v.g_residual {
-                    Ok(vl)
+                prev_v = cur_v;
+                prev_f = cur_f;
+            }
+            let (mut a, mut b) = chosen?;
+            let tol = 1.0e-12 * pressure_target + 1.0e-10;
+            for _ in 0..80 {
+                let mid = 0.5 * (a + b);
+                let jet = self.pressure_and_derivatives(1.0 / mid).ok()?;
+                let f = jet.pressure - pressure_target;
+                if (f.abs() <= tol || (b - a) <= 1.0e-14 * mid) && is_valid_root(mid, &jet) {
+                    return Some(mid);
+                }
+                if f > 0.0 {
+                    a = mid;
                 } else {
-                    Ok(vv)
+                    b = mid;
+                }
+            }
+            let mid = 0.5 * (a + b);
+            let jet = self.pressure_and_derivatives(1.0 / mid).ok()?;
+            is_valid_root(mid, &jet).then_some(mid)
+        };
+
+        let v_liq_0 = (eos_min * 1.12 - c_shift).max(v_min * 1.01);
+        let v_vap_0 = (RGAS * self.temperature / pressure_target - c_shift).max(v_min * 2.0);
+        let find_liquid = || {
+            solve_from(v_liq_0, true)
+                .ok()
+                .or_else(|| bracket_root(true))
+        };
+        let find_vapor = || {
+            solve_from(v_vap_0, false)
+                .ok()
+                .or_else(|| bracket_root(false))
+        };
+
+        match phase {
+            Phase::Vapor => find_vapor()
+                .or_else(find_liquid)
+                .ok_or(Error::NotConverged("CPA volume root")),
+            Phase::Liquid => find_liquid()
+                .or_else(find_vapor)
+                .ok_or(Error::NotConverged("CPA volume root")),
+            Phase::MinimumGibbs => {
+                let liq = find_liquid();
+                let vap = find_vapor();
+                match (liq, vap) {
+                    (Some(vl), Some(vv)) => {
+                        if (vl - vv).abs() <= 1.0e-7 * vl.max(vv) {
+                            return Ok(vl);
+                        }
+                        let st_l = self.state(1.0 / vl)?;
+                        let st_v = self.state(1.0 / vv)?;
+                        if st_l.g_residual <= st_v.g_residual {
+                            Ok(vl)
+                        } else {
+                            Ok(vv)
+                        }
+                    }
+                    (Some(v), None) | (None, Some(v)) => Ok(v),
+                    (None, None) => Err(Error::NotConverged("CPA volume root")),
                 }
             }
         }
     }
 
     /// Pure fluid saturation pressure and coexistence volumes at temperature T (K).
+    ///
+    /// If `temperature` differs from the temperature at which `self` was
+    /// prepared, evaluates a fresh prepared state at `temperature` so the
+    /// returned coexistence state always corresponds to `temperature`.
     pub fn saturation_pressure(&self, temperature: f64) -> Result<CpaSaturation> {
+        positive(temperature, "temperature")?;
         if self.model.num_components() != 1 {
             return Err(Error::InvalidInput(
                 "saturation calculation requires pure fluid",
             ));
         }
+        if (temperature - self.temperature).abs() > 1.0e-12 * self.temperature.max(1.0) {
+            let target = PreparedCpa::new(self.model, temperature, &self.mole_fractions)?;
+            return target.saturation_pressure(temperature);
+        }
 
-        let mut p = 101_325.0;
+        let comp = self.model.cubic.components()[0];
+        let tc = comp.critical_temperature;
+        let pc = comp.critical_pressure;
+        let w = comp.acentric_factor;
+        let wilson_p = (pc * 10.0_f64.powf(-(7.0 / 3.0) * (1.0 + w) * (tc / temperature - 1.0)))
+            .clamp(1.0, 0.95 * pc);
+        let mut p = if wilson_p.is_finite() && wilson_p > 0.0 {
+            wilson_p
+        } else {
+            101_325.0
+        };
 
-        for _ in 0..60 {
+        for _ in 0..80 {
             let vl = self.volume(p, Phase::Liquid)?;
             let vv = self.volume(p, Phase::Vapor)?;
 

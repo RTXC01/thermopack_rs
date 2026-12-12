@@ -8,6 +8,7 @@
 
 use crate::cubic::Cubic;
 use crate::error::{Error, Result, positive};
+use crate::excess_gibbs::MixingRule;
 use crate::excess_gibbs_data::GeCorrelation;
 use crate::translation::{TranslationKind, VolumeTranslation};
 use crate::wong_sandler::{Fraction, WongSandlerData};
@@ -152,15 +153,24 @@ impl Cubic {
     /// (`thermopack_getWSparam`).
     pub fn ws_param(&self, i: usize, j: usize) -> Result<WsPairParams> {
         self.validate_pair_indices(i, j)?;
-        if !self.mixing_rule.is_wong_sandler() {
+        if self.mixing_rule != MixingRule::WongSandler {
             return Err(Error::Unsupported(
-                "Wong-Sandler parameters are not allocated for this mixing rule",
+                "Wong-Sandler parameters are only active for MixingRule::WongSandler; use hv_param and kij/lij for HvWongSandler",
             ));
         }
         let ws = self.wong_sandler.as_ref().ok_or(Error::Unsupported(
             "Wong-Sandler parameters are not initialized",
         ))?;
         let nc = self.components().len();
+        if ws.count != nc
+            || ws.alphaij.len() != nc * nc
+            || ws.kij.len() != nc * nc
+            || ws.tauij.len() != nc * nc
+        {
+            return Err(Error::InvalidInput(
+                "Wong-Sandler parameter dimensions do not match component count",
+            ));
+        }
         let ij = i * nc + j;
         let ji = j * nc + i;
         Ok(WsPairParams {
@@ -177,9 +187,9 @@ impl Cubic {
     /// (`thermopack_setWSparam`).
     pub fn set_ws_param(&mut self, i: usize, j: usize, params: WsPairParams) -> Result<()> {
         self.validate_pair_indices(i, j)?;
-        if !self.mixing_rule.is_wong_sandler() {
+        if self.mixing_rule != MixingRule::WongSandler {
             return Err(Error::Unsupported(
-                "Wong-Sandler parameters are not allocated for this mixing rule",
+                "Wong-Sandler parameters are only active for MixingRule::WongSandler; use set_hv_param and set_kij/set_lij for HvWongSandler",
             ));
         }
         let vals = [
@@ -194,19 +204,30 @@ impl Cubic {
             return Err(Error::InvalidInput("finite WS parameters required"));
         }
         let nc = self.components().len();
-        let ws = self
-            .wong_sandler
-            .get_or_insert_with(|| WongSandlerData::new(nc));
-        ws.set_alphaij(i, j, params.alpha_ij)?;
-        ws.set_alphaij(j, i, params.alpha_ji)?;
-        ws.set_kij(i, j, Fraction::constant(params.k_ij))?;
-        ws.set_kij(j, i, Fraction::constant(params.k_ji))?;
-        ws.set_tauij(i, j, Fraction::constant(params.tau_ij))?;
-        ws.set_tauij(j, i, Fraction::constant(params.tau_ji))?;
-        let synced = ws.clone();
-        if let Some(ge) = &mut self.excess_gibbs {
-            ge.wong_sandler = Some(synced);
+        if let Some(ws) = &self.wong_sandler
+            && (ws.count != nc
+                || ws.alphaij.len() != nc * nc
+                || ws.kij.len() != nc * nc
+                || ws.tauij.len() != nc * nc)
+        {
+            return Err(Error::InvalidInput(
+                "Wong-Sandler parameter dimensions do not match component count",
+            ));
         }
+        let mut candidate = self
+            .wong_sandler
+            .clone()
+            .unwrap_or_else(|| WongSandlerData::new(nc));
+        candidate.set_alphaij(i, j, params.alpha_ij)?;
+        candidate.set_alphaij(j, i, params.alpha_ji)?;
+        candidate.set_kij(i, j, Fraction::constant(params.k_ij))?;
+        candidate.set_kij(j, i, Fraction::constant(params.k_ji))?;
+        candidate.set_tauij(i, j, Fraction::constant(params.tau_ij))?;
+        candidate.set_tauij(j, i, Fraction::constant(params.tau_ji))?;
+        if let Some(ge) = &mut self.excess_gibbs {
+            ge.wong_sandler = Some(candidate.clone());
+        }
+        self.wong_sandler = Some(candidate);
         Ok(())
     }
 
@@ -323,6 +344,9 @@ impl Cubic {
 
     /// Redefine critical temperature, critical pressure, and acentric factor of
     /// component `i`, recomputing `a0[i]` and `bi[i]` (`cbselect::redefine_TcPcAcf_comp_cubic`).
+    ///
+    /// Validates that derived `a0` and `bi` are finite and strictly positive
+    /// before committing any change so invalid inputs leave the model intact.
     pub fn redefine_critical_parameters(
         &mut self,
         i: usize,
@@ -330,6 +354,9 @@ impl Cubic {
         pc: f64,
         acf: f64,
     ) -> Result<()> {
+        if i >= self.components().len() {
+            return Err(Error::InvalidInput("component index out of range"));
+        }
         positive(tc, "critical temperature")?;
         positive(pc, "critical pressure")?;
         if !acf.is_finite() {
@@ -338,7 +365,9 @@ impl Cubic {
         let (omega_a, omega_b) = crate::cubic::omega_ab(self.kind());
         let rt_c = R * tc;
         let a0 = omega_a * rt_c * rt_c / pc;
-        let bi = omega_b * R * tc / pc;
+        let bi = omega_b * rt_c / pc;
+        positive(a0, "derived pure attraction parameter a0")?;
+        positive(bi, "derived pure covolume parameter b")?;
         self.set_component_criticals_internal(i, tc, pc, acf, a0, bi)
     }
 }

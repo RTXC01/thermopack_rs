@@ -12,6 +12,7 @@
 //! 4. Apparent-composition mathematical consistency (including multi-salt absent-ion
 //!    stability fixing Fortran's `0 * ln(0) = NaN` defect) and tuning round trips.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use thermopack_rs::wong_sandler::{Fraction, WongSandlerData, fidel_alpha};
@@ -566,128 +567,444 @@ fn eval_tuning_case(cid: &str) -> Vec<f64> {
     out
 }
 
-#[test]
-fn exact_source_cpa_cubic_tuning() {
-    let content = match env::var("CPA_CUBIC_TUNING_FIXTURE") {
-        Ok(path) => fs::read_to_string(path).expect("read live fixture"),
-        Err(_) => include_str!("fixtures/cpa_cubic_tuning.csv").to_string(),
-    };
-    let mut rows = content.lines();
-    let header = rows.next().expect("csv header");
-    assert_eq!(header, "case_id;category;tag;values");
+const EXPECTED_CASES: [(&str, &str, &str); 57] = [
+    (
+        "cpa_tvn|H2O|SRK|VDW|DEFAULT|default|320|2.2e-5|1.0",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O|SRK|VDW|DEFAULT|default|450|2.5e-3|1.4",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O|SRK|VDW|DEFAULT|orig_rdf|350|2.5e-5|1.1",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O|SRK|VDW|SINTEF|default|360|3.0e-5|1.0",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|MEOH|SRK|VDW|DEFAULT|default|330|4.5e-5|1.2",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|ETOH|SRK|VDW|DEFAULT|default|360|7.5e-5|1.0",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|NH3|SRK|VDW|3B-SINTEF|default|310|3.5e-5|1.0",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|NH3|SRK|VDW|4B-SINTEF|default|310|3.5e-5|1.0",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,CO2|SRK|VDW|DEFAULT|default|350|1.2e-4|0.7,0.5",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|CO2,H2O|SRK|VDW|DEFAULT|default|350|1.2e-4|0.5,0.7",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,ETOH|SRK|VDW|DEFAULT|default|360|6.0e-5|0.4,0.6",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,MEOH|SRK|VDW|DEFAULT|default|340|4.0e-5|0.55,0.65",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,MEOH|SRK|VDW|DEFAULT|elliot|340|4.0e-5|0.55,0.65",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,C1|SRK|VDW|DEFAULT|default|380|2.0e-4|0.6,0.4",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,C3|SRK|VDW|DEFAULT|default|370|1.5e-4|0.5,0.5",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,MEOH,C1|SRK|VDW|DEFAULT|default|390|2.5e-4|0.8,0.5,0.3",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,MEOH|SRK|HV1|DEFAULT|hv1_tuned|350|4.2e-5|0.5,0.5",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,MEOH|SRK|HV2|DEFAULT|hv2_tuned|350|4.2e-5|0.5,0.5",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tvn|H2O,CO2|SRK|WS|DEFAULT|ws_tuned|380|1.8e-4|0.6,0.4",
+        "CPA_TVN",
+        "TVN",
+    ),
+    (
+        "cpa_tp|H2O|SRK|VDW|DEFAULT|default|1|320|1.0e6|1.0",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O|SRK|VDW|DEFAULT|default|2|450|2.0e5|1.0",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|MEOH|SRK|VDW|DEFAULT|default|1|310|2.0e6|1.0",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|NH3|SRK|VDW|3B-SINTEF|default|2|360|1.0e6|1.0",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O,CO2|SRK|VDW|DEFAULT|default|2|420|4.0e6|0.4,0.6",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O,ETOH|SRK|VDW|DEFAULT|default|1|330|1.5e6|0.55,0.45",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O,ETOH|SRK|VDW|DEFAULT|orig_rdf|1|330|1.5e6|0.55,0.45",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O,C1|SRK|VDW|DEFAULT|default|2|400|3.0e6|0.3,0.7",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O,MEOH,C1|SRK|VDW|DEFAULT|default|2|430|2.0e6|0.4,0.3,0.3",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cpa_tp|H2O,CO2|SRK|WS|DEFAULT|ws_tuned|2|420|3.0e6|0.45,0.55",
+        "CPA_TP",
+        "TP",
+    ),
+    (
+        "cubic_tvn|C1,C3|PR|UMR|DEFAULT|default|310|2.0e-4|0.4,0.6",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|C1,C3,NC4|PR|UMR|DEFAULT|default|340|3.2e-4|0.5,0.4,0.3",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|C1,C3|PR|VTPR|DEFAULT|default|310|2.0e-4|0.4,0.6",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|C1,C3,NC4|SRK|VTPR|DEFAULT|default|340|3.2e-4|0.5,0.4,0.3",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|C1,C3|PR|VTPR|DEFAULT|init_vtpr|310|2.0e-4|0.4,0.6",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|CO2,C1|PR|HVWONGSANDLER|DEFAULT|default|320|2.5e-4|0.45,0.55",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|CO2,C1|PR|HVWONGSANDLER|DEFAULT|hv_ws_tuned|320|2.5e-4|0.45,0.55",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tvn|CO2,C1,C3|SRK|HVWONGSANDLER|DEFAULT|hv_ws_tuned|350|3.5e-4|0.4,0.5,0.3",
+        "CUBIC_TVN",
+        "TVN",
+    ),
+    (
+        "cubic_tp|C1,C3|PR|UMR|DEFAULT|default|2|330|3.0e6|0.4,0.6",
+        "CUBIC_TP",
+        "TP",
+    ),
+    (
+        "cubic_tp|C1,C3|PR|VTPR|DEFAULT|default|1|260|5.0e6|0.4,0.6",
+        "CUBIC_TP",
+        "TP",
+    ),
+    (
+        "cubic_tp|C1,C3|PR|VTPR|DEFAULT|init_vtpr|2|330|3.0e6|0.4,0.6",
+        "CUBIC_TP",
+        "TP",
+    ),
+    (
+        "cubic_tp|CO2,C1|PR|HVWONGSANDLER|DEFAULT|hv_ws_tuned|2|330|4.0e6|0.45,0.55",
+        "CUBIC_TP",
+        "TP",
+    ),
+    ("fidel|0.5|0.3", "FIDEL", "FIDEL"),
+    ("fidel|0.0|0.0", "FIDEL", "FIDEL"),
+    ("fidel|-0.4|0.9", "FIDEL", "FIDEL"),
+    ("fidel|1.2|-0.2", "FIDEL", "FIDEL"),
+    (
+        "bmix|C1,C3|init_vtpr|1.3333333333333333|0.4,0.6",
+        "BMIX",
+        "BMIX",
+    ),
+    ("bmix|C1,C3,NC4|umr_exp|2.0|0.3,0.4,0.3", "BMIX", "BMIX"),
+    ("apparent|h2o_nacl", "APPARENT", "APPARENT"),
+    ("apparent|h2o_nacl_cacl2", "APPARENT", "APPARENT"),
+    ("apparent|identity", "APPARENT", "APPARENT"),
+    ("tuning|hv2|CO2,C1|PR", "TUNING", "TUNING"),
+    ("tuning|ws|CO2,C1|PR", "TUNING", "TUNING"),
+    ("tuning|twu_mc_beta|CO2,H2|PR", "TUNING", "TUNING"),
+    ("tuning|alpha_name|CO2,C1|PR", "TUNING", "TUNING"),
+    ("tuning|kij_lij|CO2,C1|PR", "TUNING", "TUNING"),
+    ("tuning|vshift_quad|CO2,C1|PR", "TUNING", "TUNING"),
+    ("tuning|unifac_get|C1,C3|PR", "TUNING", "TUNING"),
+];
 
+fn verify_fixture_content(content: &str, evaluate_numerics: bool) -> Result<usize, String> {
+    let expected_map: HashMap<&str, (&str, &str)> = EXPECTED_CASES
+        .iter()
+        .map(|&(cid, cat, tag)| (cid, (cat, tag)))
+        .collect();
+    if expected_map.len() != EXPECTED_CASES.len() {
+        return Err("duplicate entry in EXPECTED_CASES".into());
+    }
+
+    let mut rows = content.lines();
+    let header = rows
+        .next()
+        .ok_or_else(|| "missing csv header".to_string())?;
+    if header != "case_id;category;tag;values" {
+        return Err(format!("unexpected csv header: {header}"));
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
     let mut count = 0usize;
     for line in rows {
         if line.trim().is_empty() {
             continue;
         }
         let cols: Vec<&str> = line.split(';').collect();
-        assert_eq!(cols.len(), 4, "malformed row: {line}");
-        let (cid, category, _tag, val_str) = (cols[0], cols[1], cols[2], cols[3]);
-        let expected = parse_f64_list(val_str);
-        let parts: Vec<&str> = cid.split('|').collect();
+        if cols.len() != 4 {
+            return Err(format!("malformed row: {line}"));
+        }
+        let (cid, category, tag, val_str) = (cols[0], cols[1], cols[2], cols[3]);
+        if !seen.insert(cid.to_string()) {
+            return Err(format!("duplicate case_id in fixture: {cid}"));
+        }
+        let &(expected_cat, expected_tag) = expected_map
+            .get(cid)
+            .ok_or_else(|| format!("unexpected case_id in fixture: {cid}"))?;
+        if category != expected_cat {
+            return Err(format!(
+                "{cid}: expected category {expected_cat}, got {category}"
+            ));
+        }
+        if tag != expected_tag {
+            return Err(format!("{cid}: expected tag {expected_tag}, got {tag}"));
+        }
 
-        let (actual, atol, rtol) = match category {
-            "CPA_TVN" => {
-                let comps: Vec<&str> = parts[1].split(',').collect();
-                let t: f64 = parts[6].parse().unwrap();
-                let v: f64 = parts[7].parse().unwrap();
-                let moles = parse_f64_list(parts[8]);
-                let model = build_cpa_case(&comps, parts[2], parts[3], parts[4], parts[5]);
-                let h = model.residual_helmholtz_tv(t, v, &moles).unwrap();
-                let mut flat = vec![h.f, h.f_t, h.f_v];
-                flat.extend_from_slice(&h.f_n);
-                flat.push(h.f_tt);
-                flat.push(h.f_tv);
-                flat.extend_from_slice(&h.f_tn);
-                flat.push(h.f_vv);
-                flat.extend_from_slice(&h.f_vn);
-                flat.extend_from_slice(&h.f_nn);
-                flat.extend_from_slice(&h.x_k);
-                (flat, 1.0e-11, 1.0e-10)
-            }
-            "CPA_TP" => {
-                let comps: Vec<&str> = parts[1].split(',').collect();
-                let phase = if parts[6] == "1" {
-                    Phase::Liquid
-                } else {
-                    Phase::Vapor
-                };
-                let t: f64 = parts[7].parse().unwrap();
-                let p: f64 = parts[8].parse().unwrap();
-                let moles = parse_f64_list(parts[9]);
-                let model = build_cpa_case(&comps, parts[2], parts[3], parts[4], parts[5]);
-                let st = model.state_tp(t, p, &moles, phase).unwrap();
-                (flatten_cpa_tp(&st), 1.0e-9, 1.0e-8)
-            }
-            "CUBIC_TVN" => {
-                let comps: Vec<&str> = parts[1].split(',').collect();
-                let t: f64 = parts[6].parse().unwrap();
-                let v: f64 = parts[7].parse().unwrap();
-                let moles = parse_f64_list(parts[8]);
-                let model = build_cubic_case(&comps, parts[2], parts[3], parts[4], parts[5]);
-                let h = model.residual_helmholtz_tv(t, v, &moles).unwrap();
-                (flatten_cubic_tvn(&h), 1.0e-11, 1.0e-10)
-            }
-            "CUBIC_TP" => {
-                let comps: Vec<&str> = parts[1].split(',').collect();
-                let phase = if parts[6] == "1" {
-                    Phase::Liquid
-                } else {
-                    Phase::Vapor
-                };
-                let t: f64 = parts[7].parse().unwrap();
-                let p: f64 = parts[8].parse().unwrap();
-                let moles = parse_f64_list(parts[9]);
-                let model = build_cubic_case(&comps, parts[2], parts[3], parts[4], parts[5]);
-                (
-                    evaluate_cubic_tp_flat(&model, t, p, &moles, phase),
-                    1.0e-9,
-                    1.0e-8,
-                )
-            }
-            "FIDEL" => {
-                let tau12: f64 = parts[1].parse().unwrap();
-                let tau21: f64 = parts[2].parse().unwrap();
-                (vec![fidel_alpha(tau12, tau21).unwrap()], 1.0e-14, 1.0e-12)
-            }
-            "BMIX" => {
-                let comps: Vec<&str> = parts[1].split(',').collect();
-                let b_exp: f64 = parts[3].parse().unwrap();
-                let moles = parse_f64_list(parts[4]);
-                let model = if parts[2] == "init_vtpr" {
-                    init_vtpr(&comps).unwrap()
-                } else {
-                    let mut m = Cubic::new(CubicKind::PengRobinson, &comps).unwrap();
-                    m.set_b_exponent(b_exp).unwrap();
-                    m
-                };
-                let mut out = vec![model.calc_bmix_cubic(&moles).unwrap()];
-                for i in 0..comps.len() {
-                    for j in 0..comps.len() {
-                        out.push(model.lowcase_bij(i, j).unwrap());
-                    }
+        if evaluate_numerics {
+            let expected = parse_f64_list(val_str);
+            let parts: Vec<&str> = cid.split('|').collect();
+
+            let (actual, atol, rtol) = match category {
+                "CPA_TVN" => {
+                    let comps: Vec<&str> = parts[1].split(',').collect();
+                    let t: f64 = parts[6].parse().unwrap();
+                    let v: f64 = parts[7].parse().unwrap();
+                    let moles = parse_f64_list(parts[8]);
+                    let model = build_cpa_case(&comps, parts[2], parts[3], parts[4], parts[5]);
+                    let h = model.residual_helmholtz_tv(t, v, &moles).unwrap();
+                    let mut flat = vec![h.f, h.f_t, h.f_v];
+                    flat.extend_from_slice(&h.f_n);
+                    flat.push(h.f_tt);
+                    flat.push(h.f_tv);
+                    flat.extend_from_slice(&h.f_tn);
+                    flat.push(h.f_vv);
+                    flat.extend_from_slice(&h.f_vn);
+                    flat.extend_from_slice(&h.f_nn);
+                    flat.extend_from_slice(&h.x_k);
+                    (flat, 1.0e-11, 1.0e-10)
                 }
-                (out, 1.0e-15, 1.0e-12)
-            }
-            "APPARENT" => (eval_apparent_case(parts[1]), 1.0e-13, 1.0e-12),
-            "TUNING" => (eval_tuning_case(cid), 1.0e-11, 1.0e-10),
-            other => panic!("unknown category {other}"),
-        };
+                "CPA_TP" => {
+                    let comps: Vec<&str> = parts[1].split(',').collect();
+                    let phase = if parts[6] == "1" {
+                        Phase::Liquid
+                    } else {
+                        Phase::Vapor
+                    };
+                    let t: f64 = parts[7].parse().unwrap();
+                    let p: f64 = parts[8].parse().unwrap();
+                    let moles = parse_f64_list(parts[9]);
+                    let model = build_cpa_case(&comps, parts[2], parts[3], parts[4], parts[5]);
+                    let st = model.state_tp(t, p, &moles, phase).unwrap();
+                    (flatten_cpa_tp(&st), 1.0e-9, 1.0e-8)
+                }
+                "CUBIC_TVN" => {
+                    let comps: Vec<&str> = parts[1].split(',').collect();
+                    let t: f64 = parts[6].parse().unwrap();
+                    let v: f64 = parts[7].parse().unwrap();
+                    let moles = parse_f64_list(parts[8]);
+                    let model = build_cubic_case(&comps, parts[2], parts[3], parts[4], parts[5]);
+                    let h = model.residual_helmholtz_tv(t, v, &moles).unwrap();
+                    (flatten_cubic_tvn(&h), 1.0e-11, 1.0e-10)
+                }
+                "CUBIC_TP" => {
+                    let comps: Vec<&str> = parts[1].split(',').collect();
+                    let phase = if parts[6] == "1" {
+                        Phase::Liquid
+                    } else {
+                        Phase::Vapor
+                    };
+                    let t: f64 = parts[7].parse().unwrap();
+                    let p: f64 = parts[8].parse().unwrap();
+                    let moles = parse_f64_list(parts[9]);
+                    let model = build_cubic_case(&comps, parts[2], parts[3], parts[4], parts[5]);
+                    (
+                        evaluate_cubic_tp_flat(&model, t, p, &moles, phase),
+                        1.0e-9,
+                        1.0e-8,
+                    )
+                }
+                "FIDEL" => {
+                    let tau12: f64 = parts[1].parse().unwrap();
+                    let tau21: f64 = parts[2].parse().unwrap();
+                    (vec![fidel_alpha(tau12, tau21).unwrap()], 1.0e-14, 1.0e-12)
+                }
+                "BMIX" => {
+                    let comps: Vec<&str> = parts[1].split(',').collect();
+                    let b_exp: f64 = parts[3].parse().unwrap();
+                    let moles = parse_f64_list(parts[4]);
+                    let model = if parts[2] == "init_vtpr" {
+                        init_vtpr(&comps).unwrap()
+                    } else {
+                        let mut m = Cubic::new(CubicKind::PengRobinson, &comps).unwrap();
+                        m.set_b_exponent(b_exp).unwrap();
+                        m
+                    };
+                    let mut out = vec![model.calc_bmix_cubic(&moles).unwrap()];
+                    for i in 0..comps.len() {
+                        for j in 0..comps.len() {
+                            out.push(model.lowcase_bij(i, j).unwrap());
+                        }
+                    }
+                    (out, 1.0e-15, 1.0e-12)
+                }
+                "APPARENT" => (eval_apparent_case(parts[1]), 1.0e-13, 1.0e-12),
+                "TUNING" => (eval_tuning_case(cid), 1.0e-11, 1.0e-10),
+                other => return Err(format!("unknown category {other}")),
+            };
 
-        assert_eq!(
-            actual.len(),
-            expected.len(),
-            "{cid}: length mismatch actual={} expected={}",
-            actual.len(),
-            expected.len()
-        );
-        for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-            assert_close(&format!("{cid}[{idx}]"), a, e, atol, rtol);
+            if actual.len() != expected.len() {
+                return Err(format!(
+                    "{cid}: length mismatch actual={} expected={}",
+                    actual.len(),
+                    expected.len()
+                ));
+            }
+            for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_close(&format!("{cid}[{idx}]"), a, e, atol, rtol);
+            }
         }
         count += 1;
     }
-    assert_eq!(count, 57, "expected all 57 pinned parity cases");
+
+    if seen.len() != EXPECTED_CASES.len() {
+        let missing: Vec<&str> = EXPECTED_CASES
+            .iter()
+            .map(|&(cid, _, _)| cid)
+            .filter(|&cid| !seen.contains(cid))
+            .collect();
+        return Err(format!(
+            "missing {} expected fixture cases: {:?}",
+            missing.len(),
+            missing
+        ));
+    }
+    Ok(count)
+}
+
+#[test]
+fn exact_source_cpa_cubic_tuning() {
+    let content = match env::var("CPA_CUBIC_TUNING_FIXTURE") {
+        Ok(path) => fs::read_to_string(path).expect("read live fixture"),
+        Err(_) => include_str!("fixtures/cpa_cubic_tuning.csv").to_string(),
+    };
+    let count = verify_fixture_content(&content, true).expect("fixture parity verification");
+    assert_eq!(count, EXPECTED_CASES.len());
+}
+
+#[test]
+fn fixture_validator_rejects_duplicate_missing_and_wrong_tag_rows() {
+    let raw = include_str!("fixtures/cpa_cubic_tuning.csv");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), EXPECTED_CASES.len() + 1);
+
+    // 1. Replacing row 2 with a duplicate of row 1 must be rejected.
+    let mut dup_lines = lines.clone();
+    dup_lines[2] = dup_lines[1];
+    assert!(
+        verify_fixture_content(&dup_lines.join("\n"), false).is_err(),
+        "duplicate row must be rejected"
+    );
+
+    // 2. Dropping a row must be rejected.
+    let missing_lines = &lines[..lines.len() - 1];
+    assert!(
+        verify_fixture_content(&missing_lines.join("\n"), false).is_err(),
+        "missing row must be rejected"
+    );
+
+    // 3. Changing a row's tag (TVN -> TP) must be rejected.
+    let mut bad_tag_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
+    bad_tag_lines[1] = bad_tag_lines[1].replacen(";TVN;", ";TP;", 1);
+    assert!(
+        verify_fixture_content(&bad_tag_lines.join("\n"), false).is_err(),
+        "wrong tag must be rejected"
+    );
+
+    // 4. Changing a row's category must be rejected.
+    let mut bad_cat_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
+    bad_cat_lines[1] = bad_cat_lines[1].replacen(";CPA_TVN;", ";CUBIC_TVN;", 1);
+    assert!(
+        verify_fixture_content(&bad_cat_lines.join("\n"), false).is_err(),
+        "wrong category must be rejected"
+    );
 }
 
 #[test]
@@ -1204,4 +1521,673 @@ fn unifac_group_interaction_setter_and_critical_redefinition() {
     assert_eq!(c.components()[0].critical_temperature, tc_new);
     assert_eq!(c.components()[0].critical_pressure, pc_new);
     assert_eq!(c.components()[0].acentric_factor, acf_new);
+}
+
+#[test]
+fn cpa_one_root_phase_selection_and_prepared_saturation_mismatch() {
+    let h2o = Cpa::new(&["H2O"]).unwrap();
+    // Subcooled liquid H2O at 280 K, 500 kPa: sole closing, mechanically stable root.
+    let prep_280 = h2o.prepare(280.0, &[1.0]).unwrap();
+    let expected_v = 1.770341186661e-5;
+    for phase in [Phase::Liquid, Phase::Vapor, Phase::MinimumGibbs] {
+        let v = prep_280.volume(5.0e5, phase).unwrap();
+        assert_close(
+            &format!("H2O 280K 500kPa {phase:?}"),
+            v,
+            expected_v,
+            1e-13,
+            1e-9,
+        );
+        let jet = prep_280.pressure_and_derivatives(1.0 / v).unwrap();
+        assert!(jet.dp_dv < 0.0, "root must be mechanically stable");
+        assert_close("pressure closure", jet.pressure, 5.0e5, 1e-2, 1e-7);
+    }
+
+    // Prepared saturation temperature mismatch: prepared at 373.15 K, queried at 500 K.
+    let prep_373 = h2o.prepare(373.15, &[1.0]).unwrap();
+    let prep_500 = h2o.prepare(500.0, &[1.0]).unwrap();
+    let sat_373 = prep_373.saturation_pressure(373.15).unwrap();
+    let sat_from_373_at_500 = prep_373.saturation_pressure(500.0).unwrap();
+    let sat_500 = prep_500.saturation_pressure(500.0).unwrap();
+    assert!(sat_373.pressure < 1.2e5 && sat_500.pressure > 2.0e6);
+    assert_close(
+        "sat 500K P",
+        sat_from_373_at_500.pressure,
+        sat_500.pressure,
+        1e-3,
+        1e-10,
+    );
+    assert_close(
+        "sat 500K vl",
+        sat_from_373_at_500.liquid_volume,
+        sat_500.liquid_volume,
+        1e-14,
+        1e-10,
+    );
+    assert_close(
+        "sat 500K vv",
+        sat_from_373_at_500.vapor_volume,
+        sat_500.vapor_volume,
+        1e-12,
+        1e-10,
+    );
+}
+
+#[test]
+fn vtpr_quantum_beta_covolume_jet_matches_centered_fd() {
+    let mut model = init_vtpr(&["C1", "C3"]).unwrap();
+    model
+        .set_beta_corr(0, "QUANTUM", &[3.0696, 12.682])
+        .unwrap();
+    let t = 150.0;
+    let v = 2.5e-4;
+    let n = [0.4, 0.6];
+
+    let h = model.residual_helmholtz_tv(t, v, &n).unwrap();
+    let dt = t * 1.0e-5;
+    let dv = v * 1.0e-5;
+    let hp_t = model.residual_helmholtz_tv(t + dt, v, &n).unwrap();
+    let hm_t = model.residual_helmholtz_tv(t - dt, v, &n).unwrap();
+    let hp_v = model.residual_helmholtz_tv(t, v + dv, &n).unwrap();
+    let hm_v = model.residual_helmholtz_tv(t, v - dv, &n).unwrap();
+
+    assert_close(
+        "VTPR+Qbeta F_T",
+        h.f_t,
+        (hp_t.f - hm_t.f) / (2.0 * dt),
+        1e-8,
+        1e-6,
+    );
+    assert_close(
+        "VTPR+Qbeta F_TT",
+        h.f_tt,
+        (hp_t.f_t - hm_t.f_t) / (2.0 * dt),
+        1e-8,
+        1e-6,
+    );
+    assert_close(
+        "VTPR+Qbeta F_V",
+        h.f_v,
+        (hp_v.f - hm_v.f) / (2.0 * dv),
+        1e-6,
+        1e-6,
+    );
+    assert_close(
+        "VTPR+Qbeta F_VV",
+        h.f_vv,
+        (hp_v.f_v - hm_v.f_v) / (2.0 * dv),
+        1e-4,
+        1e-6,
+    );
+    assert_close(
+        "VTPR+Qbeta F_TV",
+        h.f_tv,
+        (hp_t.f_v - hm_t.f_v) / (2.0 * dt),
+        1e-6,
+        1e-6,
+    );
+
+    for i in 0..2 {
+        let dn = n[i] * 1.0e-5;
+        let (mut np, mut nm) = (n, n);
+        np[i] += dn;
+        nm[i] -= dn;
+        let hp = model.residual_helmholtz_tv(t, v, &np).unwrap();
+        let hm = model.residual_helmholtz_tv(t, v, &nm).unwrap();
+        assert_close(
+            &format!("VTPR+Qbeta F_n[{i}]"),
+            h.f_n[i],
+            (hp.f - hm.f) / (2.0 * dn),
+            1e-8,
+            1e-6,
+        );
+        assert_close(
+            &format!("VTPR+Qbeta F_Tn[{i}]"),
+            h.f_tn[i],
+            (hp.f_t - hm.f_t) / (2.0 * dn),
+            1e-8,
+            1e-6,
+        );
+        assert_close(
+            &format!("VTPR+Qbeta F_Vn[{i}]"),
+            h.f_vn[i],
+            (hp.f_v - hm.f_v) / (2.0 * dn),
+            1e-6,
+            1e-6,
+        );
+        for j in 0..2 {
+            assert_close(
+                &format!("VTPR+Qbeta F_nn[{i},{j}]"),
+                h.f_nn[i * 2 + j],
+                (hp.f_n[j] - hm.f_n[j]) / (2.0 * dn),
+                1e-7,
+                1e-6,
+            );
+        }
+    }
+
+    // Non-UNIFAC GE/WS with quantum beta must be rejected explicitly rather than dropping b_T.
+    let mut hv = Cubic::with_options(
+        CubicKind::PengRobinson,
+        &["C1", "H2O"],
+        CubicOptions {
+            mixing_rule: MixingRule::HuronVidal2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hv.set_beta_corr(0, "QUANTUM", &[3.0696, 12.682]).unwrap();
+    assert!(hv.prepare(320.0, &[0.5, 0.5]).is_err());
+}
+
+#[test]
+fn apparent_composition_equal_dimension_nonidentity_dissociation_and_atomic_mod_fugacity() {
+    // Finding #3: H2O + NaCl, KCl, NaBr, KBr -> H2O, Na+, K+, Cl-, Br- (nc=5, nce=5, ncsym=1)
+    let mut app = ApparentComposition::with_ncsym(5, 5, 1).unwrap();
+    // NaCl (1) -> Na+ (1) + Cl- (3)
+    app.set_v_stoich(1, 1, 1.0).unwrap();
+    app.set_v_stoich(1, 3, 1.0).unwrap();
+    // KCl (2) -> K+ (2) + Cl- (3)
+    app.set_v_stoich(2, 2, 1.0).unwrap();
+    app.set_v_stoich(2, 3, 1.0).unwrap();
+    // NaBr (3) -> Na+ (1) + Br- (4)
+    app.set_v_stoich(3, 1, 1.0).unwrap();
+    app.set_v_stoich(3, 4, 1.0).unwrap();
+    // KBr (4) -> K+ (2) + Br- (4)
+    app.set_v_stoich(4, 2, 1.0).unwrap();
+    app.set_v_stoich(4, 4, 1.0).unwrap();
+
+    let n = [0.50, 0.05, 0.10, 0.16, 0.19];
+    let ne = app.apparent_to_real_mole_numbers(&n).unwrap();
+    let expected_ne = [0.50, 0.21, 0.29, 0.15, 0.35];
+    for i in 0..5 {
+        assert_close(&format!("5x5 ne[{i}]"), ne[i], expected_ne[i], 1e-15, 1e-15);
+    }
+
+    // Derivative transforms on quadratic test function F(ne) = 0.5 * ne^T M ne + c^T ne
+    let c = [-0.2, -0.5, -0.7, -0.4, -0.9];
+    let m = [
+        [1.1, 0.1, -0.05, 0.02, 0.03],
+        [0.1, 1.4, 0.2, -0.1, 0.05],
+        [-0.05, 0.2, 1.6, 0.15, -0.08],
+        [0.02, -0.1, 0.15, 1.3, 0.12],
+        [0.03, 0.05, -0.08, 0.12, 1.8],
+    ];
+    let eval_f = |nv: &[f64]| -> f64 {
+        let rev = app.apparent_to_real_mole_numbers(nv).unwrap();
+        let mut s = 0.0;
+        for i in 0..5 {
+            s += c[i] * rev[i];
+            for j in 0..5 {
+                s += 0.5 * rev[i] * m[i][j] * rev[j];
+            }
+        }
+        s
+    };
+    let mut fe_n = vec![0.0; 5];
+    let mut fe_nn = vec![0.0; 25];
+    for i in 0..5 {
+        fe_n[i] = c[i];
+        for j in 0..5 {
+            fe_n[i] += m[i][j] * ne[j];
+            fe_nn[i * 5 + j] = m[i][j];
+        }
+    }
+    let diffs = app
+        .real_to_apparent_differentials(Some(&fe_n), None, None, Some(&fe_nn))
+        .unwrap();
+    let fn_app = diffs.f_n.unwrap();
+    let fnn_app = diffs.f_nn.unwrap();
+    let h = 1.0e-5;
+    let h2 = 1.0e-4;
+    for i in 0..5 {
+        let (mut np, mut nm) = (n, n);
+        np[i] += h;
+        nm[i] -= h;
+        assert_close(
+            &format!("5x5 F_n[{i}]"),
+            fn_app[i],
+            (eval_f(&np) - eval_f(&nm)) / (2.0 * h),
+            1e-9,
+            1e-8,
+        );
+        for j in 0..5 {
+            let (mut npp, mut npm, mut nmp, mut nmm) = (n, n, n, n);
+            npp[i] += h2;
+            npp[j] += h2;
+            npm[i] += h2;
+            npm[j] -= h2;
+            nmp[i] -= h2;
+            nmp[j] += h2;
+            nmm[i] -= h2;
+            nmm[j] -= h2;
+            let fd = (eval_f(&npp) - eval_f(&npm) - eval_f(&nmp) + eval_f(&nmm)) / (4.0 * h2 * h2);
+            assert_close(
+                &format!("5x5 F_nn[{i},{j}]"),
+                fnn_app[i * 5 + j],
+                fd,
+                1e-7,
+                1e-7,
+            );
+        }
+    }
+
+    // Fugacity transform must NOT bypass dissociation when nc == nce == 5, ncsym == 1
+    let lnf_r = [-0.15, -0.45, -0.55, -0.35, -0.65];
+    let fug = app
+        .tp_lnfug_apparent(&n, &ne, 1.0e5, &lnf_r, None, None, None)
+        .unwrap();
+    let sumn: f64 = n.iter().sum();
+    let sumne: f64 = ne.iter().sum();
+    assert_close(
+        "5x5 lnfug[H2O]",
+        fug.ln_fugacity[0],
+        lnf_r[0] + (sumn / sumne).ln(),
+        1e-14,
+        1e-14,
+    );
+    let expected_nacl =
+        (ne[1] / sumne).ln() + lnf_r[1] + (ne[3] / sumne).ln() + lnf_r[3] - (n[1] / sumn).ln();
+    assert_close(
+        "5x5 lnfug[NaCl]",
+        fug.ln_fugacity[1],
+        expected_nacl,
+        1e-14,
+        1e-14,
+    );
+
+    // Finding #8: mod_fugacity must leave caller's buffer untouched when validation fails.
+    let mut disjoint = ApparentComposition::with_ncsym(3, 5, 1).unwrap();
+    disjoint.set_v_stoich(1, 1, 1.0).unwrap();
+    disjoint.set_v_stoich(1, 2, 1.0).unwrap();
+    disjoint.set_v_stoich(2, 3, 1.0).unwrap();
+    disjoint.set_v_stoich(2, 4, 1.0).unwrap();
+    let mut buf = [0.0, 0.0, 0.0];
+    assert!(
+        disjoint
+            .mod_fugacity(300.0, 1.0e5, &[0.9, 0.1, 0.0], &mut buf)
+            .is_err()
+    );
+    assert_eq!(
+        buf,
+        [0.0, 0.0, 0.0],
+        "mod_fugacity must not mutate buffer on error"
+    );
+}
+
+#[test]
+fn cpa_association_updates_are_atomic_and_cpa_pr_selection_is_explicit() {
+    // Finding #4: failed association updates must leave model state intact.
+    let mut cpa = Cpa::new(&["H2O", "MEOH"]).unwrap();
+    let orig_kij_eps = cpa.kij_eps.clone();
+    let orig_kij_beta = cpa.kij_beta.clone();
+    assert!(cpa.set_kij_eps_beta(0, 1, 2.0, 0.0).is_err());
+    assert_eq!(cpa.kij_eps, orig_kij_eps);
+    assert_eq!(cpa.kij_beta, orig_kij_beta);
+    // Subsequent valid rule update must succeed cleanly.
+    cpa.set_delta_comb_rule(DeltaCombRule::Elliot).unwrap();
+    assert_eq!(cpa.delta_comb_rule(), DeltaCombRule::Elliot);
+    assert_eq!(
+        cpa.association_params().delta_comb_rule,
+        DeltaCombRule::Elliot
+    );
+
+    // Failed Elliot update on a mixture containing a non-self-associating cross-site or zero beta
+    // must keep delta_comb_rule() synchronized with association_params().delta_comb_rule.
+    let mut cpa_sintef = Cpa::with_cpa_options(
+        &["H2O", "CO2"],
+        CpaOptions {
+            parameter_reference: Some("SINTEF"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        cpa_sintef
+            .set_delta_comb_rule(DeltaCombRule::Elliot)
+            .is_err()
+    );
+    assert_eq!(cpa_sintef.delta_comb_rule(), DeltaCombRule::Standard);
+    assert_eq!(
+        cpa_sintef.association_params().delta_comb_rule,
+        DeltaCombRule::Standard
+    );
+
+    // Finding #5: legacy Cpa::with_options preserves parent CPA-PR binary lookup, while
+    // Cpa::with_cpa_options uses explicit EOS-specific ("CPA-PR") selection.
+    let legacy_h2o_c3 = Cpa::with_options(&["H2O", "C3"], CpaCubicKind::Pr, None).unwrap();
+    assert_close(
+        "legacy CPA-PR H2O/C3 kij",
+        legacy_h2o_c3.get_kij(0, 1),
+        0.1135,
+        1e-15,
+        1e-15,
+    );
+    let eos_h2o_c3 = Cpa::with_cpa_options(
+        &["H2O", "C3"],
+        CpaOptions {
+            cubic_kind: CpaCubicKind::Pr,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_close(
+        "EOS-specific CPA-PR H2O/C3 kij",
+        eos_h2o_c3.get_kij(0, 1),
+        0.0,
+        1e-15,
+        1e-15,
+    );
+    assert!(!eos_h2o_c3.eps_comb_arithmetic[1]);
+
+    let legacy_h2o_co2 = Cpa::with_options(&["H2O", "CO2"], CpaCubicKind::Pr, None).unwrap();
+    assert_close(
+        "legacy CPA-PR H2O/CO2 kij",
+        legacy_h2o_co2.get_kij(0, 1),
+        0.04626056,
+        1e-15,
+        1e-15,
+    );
+    let eos_h2o_co2 = Cpa::with_cpa_options(
+        &["H2O", "CO2"],
+        CpaOptions {
+            cubic_kind: CpaCubicKind::Pr,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_close(
+        "EOS-specific CPA-PR H2O/CO2 kij",
+        eos_h2o_co2.get_kij(0, 1),
+        0.03,
+        1e-15,
+        1e-15,
+    );
+}
+
+#[test]
+fn wong_sandler_guards_bmix_normalization_critical_rollback_and_cpa_vshift() {
+    // Finding #6: validate WS dimensions before indexing & reject inactive WS tuning on HvWongSandler.
+    let bad_ws = WongSandlerData::new(1);
+    assert!(
+        Cubic::with_options(
+            CubicKind::PengRobinson,
+            &["CO2", "C1"],
+            CubicOptions {
+                mixing_rule: MixingRule::WongSandler,
+                wong_sandler: Some(&bad_ws),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        Cpa::with_cpa_options(
+            &["H2O", "CO2"],
+            CpaOptions {
+                mixing_rule: MixingRule::WongSandler,
+                wong_sandler: Some(&bad_ws),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    let mut hvws_cubic = Cubic::with_options(
+        CubicKind::PengRobinson,
+        &["CO2", "C1"],
+        CubicOptions {
+            mixing_rule: MixingRule::HvWongSandler,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws_p = WsPairParams {
+        alpha_ij: 0.3,
+        alpha_ji: 0.3,
+        k_ij: 0.1,
+        k_ji: 0.1,
+        tau_ij: 0.2,
+        tau_ji: -0.1,
+    };
+    assert!(hvws_cubic.ws_param(0, 1).is_err());
+    assert!(hvws_cubic.set_ws_param(0, 1, ws_p).is_err());
+    let mut hvws_cpa = Cpa::with_cpa_options(
+        &["H2O", "CO2"],
+        CpaOptions {
+            mixing_rule: MixingRule::HvWongSandler,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(hvws_cpa.ws_param(0, 1).is_err());
+    assert!(hvws_cpa.set_ws_param(0, 1, ws_p).is_err());
+
+    // Finding #7: CPA volume translation activation & derivatives.
+    let base_cpa = Cpa::new(&["H2O"]).unwrap();
+    let mut shift_cpa = Cpa::new(&["H2O"]).unwrap();
+    let c_shift = 5.0e-6;
+    shift_cpa
+        .set_volume_shift_parameters(
+            0,
+            VolumeShiftParams {
+                coefficients: [c_shift, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ci_type: TranslationKind::Constant,
+            },
+        )
+        .unwrap();
+    assert!(!shift_cpa.volume_translation_enabled());
+    shift_cpa.set_volume_translation_enabled(true);
+    assert!(shift_cpa.volume_translation_enabled());
+    let v_base = base_cpa
+        .volume_tp(350.0, 1.0e6, &[1.0], Phase::Liquid)
+        .unwrap();
+    let v_shift = shift_cpa
+        .volume_tp(350.0, 1.0e6, &[1.0], Phase::Liquid)
+        .unwrap();
+    assert_close(
+        "CPA volume shift delta",
+        v_base - v_shift,
+        c_shift,
+        1e-14,
+        1e-10,
+    );
+    // Verify translated CPA TVN derivatives match central FD.
+    let (t, v, n) = (350.0, 2.5e-5, [1.0]);
+    let h = shift_cpa.residual_helmholtz_tv(t, v, &n).unwrap();
+    let dv = v * 1.0e-5;
+    let dt = t * 1.0e-5;
+    let hp_v = shift_cpa.residual_helmholtz_tv(t, v + dv, &n).unwrap();
+    let hm_v = shift_cpa.residual_helmholtz_tv(t, v - dv, &n).unwrap();
+    let hp_t = shift_cpa.residual_helmholtz_tv(t + dt, v, &n).unwrap();
+    let hm_t = shift_cpa.residual_helmholtz_tv(t - dt, v, &n).unwrap();
+    assert_close(
+        "shifted CPA F_V",
+        h.f_v,
+        (hp_v.f - hm_v.f) / (2.0 * dv),
+        1e-6,
+        1e-6,
+    );
+    assert_close(
+        "shifted CPA F_VV",
+        h.f_vv,
+        (hp_v.f_v - hm_v.f_v) / (2.0 * dv),
+        1e-3,
+        1e-5,
+    );
+    assert_close(
+        "shifted CPA F_T",
+        h.f_t,
+        (hp_t.f - hm_t.f) / (2.0 * dt),
+        1e-8,
+        1e-6,
+    );
+    assert_close(
+        "shifted CPA F_TV",
+        h.f_tv,
+        (hp_t.f_v - hm_t.f_v) / (2.0 * dt),
+        1e-5,
+        1e-5,
+    );
+    // Also exercise temperature-dependent quadratic volume shift on binary H2O+MEOH CPA
+    // so every Peneloux chain-rule term (ct, ctt, ci, cit, f_tn, f_vn, f_nn) is FD-checked.
+    let mut quad_cpa = Cpa::new(&["H2O", "MEOH"]).unwrap();
+    quad_cpa
+        .set_volume_shift_parameters(
+            0,
+            VolumeShiftParams {
+                coefficients: [2.0e-6, -3.0e-9, 1.5e-12, 0.0, 0.0, 0.0],
+                ci_type: TranslationKind::Quadratic,
+            },
+        )
+        .unwrap();
+    quad_cpa
+        .set_volume_shift_parameters(
+            1,
+            VolumeShiftParams {
+                coefficients: [3.5e-6, -4.0e-9, 2.0e-12, 0.0, 0.0, 0.0],
+                ci_type: TranslationKind::Quadratic,
+            },
+        )
+        .unwrap();
+    quad_cpa.set_volume_translation_enabled(true);
+    let (qt, qv, qn) = (355.0, 4.5e-5, [0.6, 0.4]);
+    let qh = quad_cpa.residual_helmholtz_tv(qt, qv, &qn).unwrap();
+    let qdt = qt * 1.0e-5;
+    let qdv = qv * 1.0e-5;
+    let qhp_t = quad_cpa.residual_helmholtz_tv(qt + qdt, qv, &qn).unwrap();
+    let qhm_t = quad_cpa.residual_helmholtz_tv(qt - qdt, qv, &qn).unwrap();
+    let qhp_v = quad_cpa.residual_helmholtz_tv(qt, qv + qdv, &qn).unwrap();
+    let qhm_v = quad_cpa.residual_helmholtz_tv(qt, qv - qdv, &qn).unwrap();
+    assert_close(
+        "quad CPA F_T",
+        qh.f_t,
+        (qhp_t.f - qhm_t.f) / (2.0 * qdt),
+        1e-8,
+        1e-6,
+    );
+    assert_close(
+        "quad CPA F_TT",
+        qh.f_tt,
+        (qhp_t.f_t - qhm_t.f_t) / (2.0 * qdt),
+        1e-8,
+        1e-6,
+    );
+    assert_close(
+        "quad CPA F_V",
+        qh.f_v,
+        (qhp_v.f - qhm_v.f) / (2.0 * qdv),
+        1e-6,
+        1e-6,
+    );
+    assert_close(
+        "quad CPA F_VV",
+        qh.f_vv,
+        (qhp_v.f_v - qhm_v.f_v) / (2.0 * qdv),
+        1e-3,
+        1e-5,
+    );
+    assert_close(
+        "quad CPA F_TV",
+        qh.f_tv,
+        (qhp_t.f_v - qhm_t.f_v) / (2.0 * qdt),
+        1e-5,
+        1e-5,
+    );
+    for i in 0..2 {
+        let dn = qn[i] * 1.0e-5;
+        let (mut np, mut nm) = (qn, qn);
+        np[i] += dn;
+        nm[i] -= dn;
+        let hp = quad_cpa.residual_helmholtz_tv(qt, qv, &np).unwrap();
+        let hm = quad_cpa.residual_helmholtz_tv(qt, qv, &nm).unwrap();
+        assert_close(
+            &format!("quad CPA F_n[{i}]"),
+            qh.f_n[i],
+            (hp.f - hm.f) / (2.0 * dn),
+            1e-8,
+            1e-6,
+        );
+        assert_close(
+            &format!("quad CPA F_Tn[{i}]"),
+            qh.f_tn[i],
+            (hp.f_t - hm.f_t) / (2.0 * dn),
+            1e-8,
+            1e-6,
+        );
+        assert_close(
+            &format!("quad CPA F_Vn[{i}]"),
+            qh.f_vn[i],
+            (hp.f_v - hm.f_v) / (2.0 * dn),
+            1e-5,
+            1e-5,
+        );
+        for j in 0..2 {
+            assert_close(
+                &format!("quad CPA F_nn[{i},{j}]"),
+                qh.f_nn[i * 2 + j],
+                (hp.f_n[j] - hm.f_n[j]) / (2.0 * dn),
+                1e-6,
+                1e-5,
+            );
+        }
+    }
+    // Also exercise CpaOptions { volume_translation: true }.
+    let opt_cpa = Cpa::with_cpa_options(
+        &["H2O"],
+        CpaOptions {
+            volume_translation: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(opt_cpa.volume_translation_enabled());
+
+    // Finding #9: calc_bmix_cubic normalizes before quadratic sum at extreme tiny scale.
+    let mut bmix_m = Cubic::new(CubicKind::PengRobinson, &["C1", "NC4"]).unwrap();
+    bmix_m.set_b_exponent(2.0).unwrap();
+    let b_norm = bmix_m.calc_bmix_cubic(&[0.5, 0.5]).unwrap();
+    let b_tiny = bmix_m.calc_bmix_cubic(&[5.0e-201, 5.0e-201]).unwrap();
+    assert_close("bmix extreme scale", b_tiny, b_norm, 1e-18, 1e-14);
+
+    // Finding #10: redefine_critical_parameters rejects overflow and leaves EOS intact.
+    let mut crit_m = Cubic::new(CubicKind::PengRobinson, &["C1", "C3"]).unwrap();
+    let orig_tc = crit_m.components()[0].critical_temperature;
+    let orig_pc = crit_m.components()[0].critical_pressure;
+    assert!(
+        crit_m
+            .redefine_critical_parameters(0, f64::MAX, 1.0, 0.2)
+            .is_err()
+    );
+    assert_eq!(crit_m.components()[0].critical_temperature, orig_tc);
+    assert_eq!(crit_m.components()[0].critical_pressure, orig_pc);
+    assert!(crit_m.prepare(300.0, &[0.5, 0.5]).is_ok());
+
+    // Finding #12: verify CpaTpState partial-molar vs raw-mole conventions on H2O/MEOH.
+    let bin = Cpa::new(&["H2O", "MEOH"]).unwrap();
+    let st = bin
+        .state_tp(350.0, 1.0e5, &[0.7, 0.3], Phase::Vapor)
+        .unwrap();
+    let dn = 1.0e-6;
+    let st_p = bin
+        .state_tp(350.0, 1.0e5, &[0.7, 0.3 + dn], Phase::Vapor)
+        .unwrap();
+    let st_m = bin
+        .state_tp(350.0, 1.0e5, &[0.7, 0.3 - dn], Phase::Vapor)
+        .unwrap();
+    let ext_v_fd = ((1.0 + dn) * st_p.volume - (1.0 - dn) * st_m.volume) / (2.0 * dn);
+    let z_fd = (st_p.compressibility_factor.value - st_m.compressibility_factor.value) / (2.0 * dn);
+    assert_close(
+        "partial molar V_dn[1]",
+        st.specific_volume.dn[1],
+        ext_v_fd,
+        1e-9,
+        1e-6,
+    );
+    assert_close(
+        "raw mole Z_dn[1]",
+        st.compressibility_factor.dn[1],
+        z_fd,
+        1e-9,
+        1e-6,
+    );
 }

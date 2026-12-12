@@ -833,10 +833,22 @@ impl Cubic {
         if tcpr || quantum || options.volume_translation {
             model.enable_volume_translation(parameter_reference)?;
         }
-        if options.wong_sandler.is_some() && !options.mixing_rule.is_wong_sandler() {
-            return Err(Error::InvalidInput(
-                "the Wong-Sandler parameters need the Wong-Sandler mixing rule",
-            ));
+        if let Some(data) = options.wong_sandler {
+            if options.mixing_rule != crate::excess_gibbs::MixingRule::WongSandler {
+                return Err(Error::InvalidInput(
+                    "the Wong-Sandler parameters need the Wong-Sandler mixing rule",
+                ));
+            }
+            let nc = model.components.len();
+            if data.count != nc
+                || data.kij.len() != nc * nc
+                || data.tauij.len() != nc * nc
+                || data.alphaij.len() != nc * nc
+            {
+                return Err(Error::InvalidInput(
+                    "Wong-Sandler parameter dimensions do not match component count",
+                ));
+            }
         }
         if options.mixing_rule.is_excess_gibbs() {
             if matches!(
@@ -897,10 +909,22 @@ impl Cubic {
         model.kij.fill(0.0);
         model.lij.fill(0.0);
         model.rebuild_pairs();
-        if wong_sandler.is_some() && !mixing_rule.is_wong_sandler() {
-            return Err(Error::InvalidInput(
-                "the Wong-Sandler parameters need a Wong-Sandler mixing rule",
-            ));
+        if let Some(data) = wong_sandler {
+            if mixing_rule != crate::excess_gibbs::MixingRule::WongSandler {
+                return Err(Error::InvalidInput(
+                    "the Wong-Sandler parameters need the Wong-Sandler mixing rule",
+                ));
+            }
+            let nc = model.components.len();
+            if data.count != nc
+                || data.kij.len() != nc * nc
+                || data.tauij.len() != nc * nc
+                || data.alphaij.len() != nc * nc
+            {
+                return Err(Error::InvalidInput(
+                    "Wong-Sandler parameter dimensions do not match component count",
+                ));
+            }
         }
         if mixing_rule.is_excess_gibbs() {
             let comp_idents: Vec<&str> = model.components.iter().map(|c| c.ident).collect();
@@ -922,9 +946,6 @@ impl Cubic {
                     .unwrap_or_else(|| crate::wong_sandler::WongSandlerData::new(names.len()));
                 model.excess_gibbs.as_mut().unwrap().wong_sandler = Some(ws_data.clone());
                 model.wong_sandler = Some(ws_data);
-            } else if let Some(data) = wong_sandler {
-                model.excess_gibbs.as_mut().unwrap().wong_sandler = Some(data.clone());
-                model.wong_sandler = Some(data.clone());
             }
             model.mixing_rule = mixing_rule;
         }
@@ -1628,19 +1649,29 @@ impl Cubic {
         }
         let sumn: f64 = z.iter().copied().sum();
         positive(sumn, "total moles")?;
-        if !self.has_power_covolume() {
-            let sum_b: f64 = z.iter().zip(&self.bi).map(|(&zi, &bi)| zi * bi).sum();
-            return Ok(sum_b / sumn);
-        }
-        let mut bmix = 0.0;
-        for (i, &zi) in z.iter().enumerate() {
-            let mut bi = 0.0;
-            for (j, &zj) in z.iter().enumerate() {
-                bi += zj * self.lowcase_bij(i, j)?;
+        let mut x = Vec::with_capacity(n);
+        for &zi in z {
+            let xi = zi / sumn;
+            if !xi.is_finite() {
+                return Err(Error::InvalidInput("non-finite normalized composition"));
             }
-            bmix += zi * bi;
+            x.push(xi);
         }
-        Ok(bmix / (sumn * sumn))
+        let bmix = if !self.has_power_covolume() {
+            x.iter().zip(&self.bi).map(|(&xi, &bi)| xi * bi).sum()
+        } else {
+            let mut sum = 0.0;
+            for (i, &xi) in x.iter().enumerate() {
+                let mut bi = 0.0;
+                for (j, &xj) in x.iter().enumerate() {
+                    bi += xj * self.lowcase_bij(i, j)?;
+                }
+                sum += xi * bi;
+            }
+            sum
+        };
+        positive(bmix, "mixture covolume")?;
+        Ok(bmix)
     }
 
     pub(crate) fn validate_pair_indices(&self, i: usize, j: usize) -> Result<()> {
@@ -1665,6 +1696,13 @@ impl Cubic {
         a0: f64,
         bi: f64,
     ) -> Result<()> {
+        positive(tc, "critical temperature")?;
+        positive(pc, "critical pressure")?;
+        if !acf.is_finite() {
+            return Err(Error::InvalidInput("finite acentric factor required"));
+        }
+        positive(a0, "derived pure attraction parameter a0")?;
+        positive(bi, "derived pure covolume parameter b")?;
         let comp = self
             .components
             .get_mut(i)
@@ -1824,6 +1862,11 @@ impl Cubic {
         positive(b, "mixture covolume")?;
 
         if let Some(ge) = &self.excess_gibbs {
+            if self.variable_beta && !ge.mrule.is_unifac() {
+                return Err(Error::Unsupported(
+                    "temperature-dependent covolume beta is not supported with Huron-Vidal, NRTL, or Wong-Sandler mixing",
+                ));
+            }
             let mut a_pure = Vec::with_capacity(n);
             for i in 0..n {
                 let tc = self.components[i].critical_temperature;
@@ -1839,7 +1882,7 @@ impl Cubic {
                 self.kind,
                 temperature,
                 composition,
-                &self.bi,
+                &b_pure,
                 &a_pure,
                 b,
             )?;
@@ -2021,6 +2064,11 @@ impl Cubic {
         let mut ge_a_nn = None;
         let mut prepared_wong_sandler = None;
         if wong_sandler {
+            if self.variable_beta {
+                return Err(Error::Unsupported(
+                    "temperature-dependent covolume beta is not supported with Wong-Sandler mixing",
+                ));
+            }
             // The Wong-Sandler rule replaces the attraction and the covolume
             // of the mixture with its own coefficients. The partial
             // attraction parameters of the native library are the half of the
@@ -2067,6 +2115,9 @@ impl Cubic {
             let mut a_pure = Vec::with_capacity(n);
             let mut da_pure = Vec::with_capacity(n);
             let mut d2a_pure = Vec::with_capacity(n);
+            let mut b_pure = Vec::with_capacity(n);
+            let mut b_pure_t = Vec::with_capacity(n);
+            let mut b_pure_tt = Vec::with_capacity(n);
             for i in 0..n {
                 let tc = self.components[i].critical_temperature;
                 let crate::AlphaValue {
@@ -2077,25 +2128,43 @@ impl Cubic {
                 a_pure.push(self.a0[i] * alpha);
                 da_pure.push(self.a0[i] * alpha_t);
                 d2a_pure.push(self.a0[i] * alpha_tt);
+                if let Some(beta) = &beta {
+                    b_pure.push(beta.components[i].value);
+                    b_pure_t.push(beta.components[i].dt);
+                    b_pure_tt.push(beta.components[i].dtt);
+                } else {
+                    b_pure.push(self.bi[i]);
+                    b_pure_t.push(0.0);
+                    b_pure_tt.push(0.0);
+                }
             }
+            let (b_t, b_tt, b_partial_t): (f64, f64, Vec<f64>) = match &beta {
+                Some(beta) => (beta.dt, beta.dtt, beta.partial_t.clone()),
+                None => (0.0, 0.0, vec![0.0; n]),
+            };
             let mut b_second = vec![0.; n * n];
             for i in 0..n {
                 for j in 0..n {
-                    let bij = self.pair_covolume(i, j, self.bi[i], self.bi[j]);
+                    let bij = self.pair_covolume(i, j, b_pure[i], b_pure[j]);
                     b_second[i * n + j] = 2.0 * bij - buffer[2 * n + i] - buffer[2 * n + j];
                 }
             }
-            let jet = crate::excess_gibbs::excess_gibbs_cubic_mix_with_covolume(
+            let jet = crate::excess_gibbs::excess_gibbs_cubic_mix_with_covolume_jet(
                 ge,
                 self.kind,
                 temperature,
                 composition,
-                &self.bi,
+                &b_pure,
+                &b_pure_t,
+                &b_pure_tt,
                 &a_pure,
                 &da_pure,
                 &d2a_pure,
                 b,
+                b_t,
+                b_tt,
                 &buffer[2 * n..3 * n],
+                &b_partial_t,
                 &b_second,
             )?;
             for (slot, &ai) in buffer[n..2 * n].iter_mut().zip(jet.da_dni.iter()) {
@@ -2237,6 +2306,16 @@ impl PreparedState<'_> {
     #[inline]
     pub(crate) fn mixture_a_derivatives(&self) -> (f64, f64, f64) {
         (self.a, self.at, self.att)
+    }
+
+    #[inline]
+    pub(crate) fn volume_shift_c(&self) -> f64 {
+        self.translation.as_ref().map_or(0.0, |tr| tr.c)
+    }
+
+    #[inline]
+    pub(crate) fn translation(&self) -> Option<&crate::translation::PreparedTranslation> {
+        self.translation.as_ref()
     }
 
     /// Allocation-free scalar pressure jet `(f, f_v, f_vv, f_tv)` on a unit-mole

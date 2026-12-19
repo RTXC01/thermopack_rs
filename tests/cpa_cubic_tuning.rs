@@ -2302,11 +2302,198 @@ fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundar
         .state_tp(300.0, jet_target.pressure, &[1.0], Phase::Liquid)
         .unwrap();
     assert!(st_liq.compressibility_factor.value > 0.0 && st_liq.volume < 1.0e-11);
+    // Round 3 Finding #2: pure-fluid extensivity & extensive-volume centered FD at V=1e-13.
+    // Note: at V = 1e-13 and c = 1.795e-5, ulp(v_eos)/V ~ 3.4e-8 sets the f64 conditioning floor.
+    assert_close(
+        "translated boundary pure extensivity V_bar/v",
+        st_liq.specific_volume.dn[0] / st_liq.volume,
+        1.0,
+        1e-6,
+        1e-6,
+    );
+    assert_close(
+        "translated boundary pure Gibbs-Duhem dlnphi_dn",
+        st_liq.ln_fugacity.dn[0],
+        0.0,
+        1e-6,
+        1e-6,
+    );
+    let dn = 1.0e-5;
+    let st_p = shifted
+        .state_tp(300.0, jet_target.pressure, &[1.0 + dn], Phase::Liquid)
+        .unwrap();
+    let st_m = shifted
+        .state_tp(300.0, jet_target.pressure, &[1.0 - dn], Phase::Liquid)
+        .unwrap();
+    let v_ext_fd = ((1.0 + dn) * st_p.volume - (1.0 - dn) * st_m.volume) / (2.0 * dn);
+    assert_close(
+        "translated boundary pure extensive V centered FD",
+        st_liq.specific_volume.dn[0],
+        v_ext_fd,
+        1e-18,
+        1e-7,
+    );
     let v_vap = prep_s.volume(jet_target.pressure, Phase::Vapor).unwrap();
     assert!(
         v_vap > 1.0e-3,
         "expected vapor root at high volume, got {v_vap:e}"
     );
+
+    // Round 3 Finding #1: test both sides of P_limit = P_unshifted(V = c_large)
+    // using the same evaluator.
+    let unshifted_prep = h2o.prepare(300.0, &[1.0]).unwrap();
+    let limit_jet = unshifted_prep
+        .pressure_and_derivatives(1.0 / c_large)
+        .unwrap();
+    let p_limit = limit_jet.pressure;
+    assert!(p_limit > 0.0 && limit_jet.dp_dv < 0.0);
+
+    // Above P_limit: dense root lies outside V > 0; Liquid, Vapor, and MinimumGibbs
+    // must all reject the clipped boundary floor and return the sole vapor root.
+    for delta in [0.001, 0.005] {
+        let p_above = p_limit + delta;
+        let v_expected_vap = prep_s.volume(p_above, Phase::Vapor).unwrap();
+        assert!(
+            v_expected_vap > 1.0e-2,
+            "expected vapor root above P_limit+{delta}, got {v_expected_vap:e}"
+        );
+        for phase in [Phase::Liquid, Phase::MinimumGibbs, Phase::Vapor] {
+            let v_got = prep_s.volume(p_above, phase).unwrap();
+            assert_close(
+                &format!("above P_limit+{delta} {phase:?} returns sole vapor root"),
+                v_got,
+                v_expected_vap,
+                1e-12,
+                1e-10,
+            );
+            let jet = prep_s.pressure_and_derivatives(1.0 / v_got).unwrap();
+            assert!(jet.pressure > 0.0 && jet.dp_dv < 0.0);
+            assert_close(
+                &format!("above P_limit+{delta} {phase:?} P closure"),
+                jet.pressure,
+                p_above,
+                1e-4,
+                1e-7,
+            );
+        }
+    }
+
+    // Below P_limit: dense liquid root is strictly interior (V > 0); Liquid must
+    // recover the close positive liquid root with accurate closure and extensivity,
+    // while Vapor still recovers the distinct vapor root.
+    for delta in [0.001, 0.005] {
+        let p_below = p_limit - delta;
+        let v_liq_b = prep_s.volume(p_below, Phase::Liquid).unwrap();
+        let v_approx = delta / limit_jet.dp_dv.abs();
+        assert!(
+            v_liq_b > 0.0 && v_liq_b < 1.0e-12,
+            "expected interior liquid root below P_limit-{delta}, got {v_liq_b:e}"
+        );
+        assert_close(
+            &format!("below P_limit-{delta} liquid V linear check"),
+            v_liq_b,
+            v_approx,
+            1e-20,
+            1e-3,
+        );
+        let jet_b = prep_s.pressure_and_derivatives(1.0 / v_liq_b).unwrap();
+        assert!(jet_b.pressure > 0.0 && jet_b.dp_dv < 0.0);
+        assert_close(
+            &format!("below P_limit-{delta} liquid P closure"),
+            jet_b.pressure,
+            p_below,
+            1e-4,
+            1e-7,
+        );
+        let st_b = shifted
+            .state_tp(300.0, p_below, &[1.0], Phase::Liquid)
+            .unwrap();
+        assert_close(
+            &format!("below P_limit-{delta} pure extensivity V_bar/v"),
+            st_b.specific_volume.dn[0] / st_b.volume,
+            1.0,
+            2e-3,
+            2e-3,
+        );
+        let v_vap_b = prep_s.volume(p_below, Phase::Vapor).unwrap();
+        assert!(
+            v_vap_b > 1.0e-2,
+            "expected distinct vapor root below P_limit-{delta}, got {v_vap_b:e}"
+        );
+    }
+
+    // Round 3 Finding #2 (mixture): independent translated binary H2O+MEOH CPA
+    // with large shifts close to liquid volume + temperature dependence; verify
+    // Euler extensivity, centered-FD partial molar volumes, and Gibbs-Duhem.
+    let mut mix_shift = Cpa::new(&["H2O", "MEOH"]).unwrap();
+    mix_shift
+        .set_volume_shift_parameters(
+            0,
+            VolumeShiftParams {
+                coefficients: [1.5e-5, -2.0e-9, 1.0e-12, 0.0, 0.0, 0.0],
+                ci_type: TranslationKind::Quadratic,
+            },
+        )
+        .unwrap();
+    mix_shift
+        .set_volume_shift_parameters(
+            1,
+            VolumeShiftParams {
+                coefficients: [3.2e-5, -3.0e-9, 1.5e-12, 0.0, 0.0, 0.0],
+                ci_type: TranslationKind::Quadratic,
+            },
+        )
+        .unwrap();
+    mix_shift.set_volume_translation_enabled(true);
+    let (mt, mp, mn) = (340.0, 5.0e5, [0.6, 0.4]);
+    let mst = mix_shift.state_tp(mt, mp, &mn, Phase::Liquid).unwrap();
+    let v_euler = mn[0] * mst.specific_volume.dn[0] + mn[1] * mst.specific_volume.dn[1];
+    assert_close(
+        "translated binary CPA Euler extensivity",
+        v_euler,
+        mst.volume,
+        1e-16,
+        1e-10,
+    );
+    let mdn = 1.0e-6;
+    for j in 0..2 {
+        let (mut np, mut nm) = (mn, mn);
+        np[j] += mdn;
+        nm[j] -= mdn;
+        let sp = mix_shift.state_tp(mt, mp, &np, Phase::Liquid).unwrap();
+        let sm = mix_shift.state_tp(mt, mp, &nm, Phase::Liquid).unwrap();
+        let n_p: f64 = np.iter().sum();
+        let n_m: f64 = nm.iter().sum();
+        let v_bar_fd = (n_p * sp.volume - n_m * sm.volume) / (2.0 * mdn);
+        assert_close(
+            &format!("translated binary CPA partial molar V[{j}] FD"),
+            mst.specific_volume.dn[j],
+            v_bar_fd,
+            1e-12,
+            1e-6,
+        );
+        for i in 0..2 {
+            let lnf_fd = (sp.ln_fugacity.ln_phi[i] - sm.ln_fugacity.ln_phi[i]) / (2.0 * mdn);
+            assert_close(
+                &format!("translated binary CPA dlnphi_dn[{i},{j}] FD"),
+                mst.ln_fugacity.dn[i * 2 + j],
+                lnf_fd,
+                1e-6,
+                1e-5,
+            );
+        }
+    }
+    // Gibbs-Duhem: sum_i n_i d(ln phi_i)/dn_j == 0
+    for j in 0..2 {
+        let gd = mn[0] * mst.ln_fugacity.dn[j] + mn[1] * mst.ln_fugacity.dn[2 + j];
+        assert_close(
+            &format!("translated binary CPA Gibbs-Duhem col {j}"),
+            gd,
+            0.0,
+            1e-9,
+            1e-9,
+        );
+    }
 }
 
 #[test]

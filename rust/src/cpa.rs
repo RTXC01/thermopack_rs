@@ -944,28 +944,11 @@ impl Cpa {
             ));
         }
 
-        let h = prepared.residual_helmholtz_tv_unit(v_molar)?;
+        let (h, p_eval, p_v, p_t, p_n) =
+            prepared.residual_helmholtz_and_pressure_unit(v_molar, true)?;
         let t = temperature;
         let v = v_molar;
         let inv_n = 1.0 / total;
-        let (p_eval, p_v, p_t) = if prepared
-            .cubic_state
-            .translation()
-            .is_some_and(|tr| tr.c.abs() > 0.1 * v)
-        {
-            let jet = prepared.pressure_and_derivatives_unit(v)?;
-            (jet.pressure, jet.dp_dv, jet.dp_dt)
-        } else {
-            let p_eval = RGAS * t / v - RGAS * t * h.f_v;
-            let p_v = -RGAS * t / (v * v) - RGAS * t * h.f_vv;
-            let p_t = p_eval / t - RGAS * t * h.f_tv;
-            (p_eval, p_v, p_t)
-        };
-        let p_n: Vec<f64> = h
-            .f_vn
-            .iter()
-            .map(|&fvn| RGAS * t / v - RGAS * t * fvn)
-            .collect();
 
         if !p_v.is_finite() || p_v == 0.0 {
             return Err(Error::InvalidInput("singular pressure volume derivative"));
@@ -1667,6 +1650,82 @@ impl<'a> PreparedCpa<'a> {
         })
     }
 
+    /// Evaluate the 10-block reduced residual Helmholtz energy together with
+    /// cancellation-free EOS-coordinate pressure derivatives `(P, P_V, P_T, P_n)`
+    /// on a unit-mole basis (`N = 1`, molar volume `v_unit [m^3/mol]`).
+    fn residual_helmholtz_and_pressure_unit(
+        &self,
+        v_unit: f64,
+        need_p_n: bool,
+    ) -> Result<(CpaHelmholtz, f64, f64, f64, Vec<f64>)> {
+        let (cubic, mut cp) = self
+            .cubic_state
+            .residual_helmholtz_and_pressure_tv_unit(v_unit, need_p_n)?;
+        if !self.model.assoc.has_sites() {
+            return Ok((
+                CpaHelmholtz {
+                    f: cubic.f,
+                    f_t: cubic.f_t,
+                    f_v: cubic.f_v,
+                    f_n: cubic.f_n,
+                    f_tt: cubic.f_tt,
+                    f_tv: cubic.f_tv,
+                    f_tn: cubic.f_tn,
+                    f_vv: cubic.f_vv,
+                    f_vn: cubic.f_vn,
+                    f_nn: cubic.f_nn,
+                    x_k: Vec::new(),
+                },
+                cp.p,
+                cp.p_v,
+                cp.p_t,
+                cp.p_n,
+            ));
+        }
+        let rt = RGAS * self.temperature;
+        let assoc = self.assoc_helmholtz_unit(v_unit)?;
+        let nc = self.model.num_components();
+        let mut f_n = cubic.f_n;
+        let mut f_tn = cubic.f_tn;
+        let mut f_vn = cubic.f_vn;
+        let mut f_nn = cubic.f_nn;
+        for i in 0..nc {
+            f_n[i] += assoc.f_n[i];
+            f_tn[i] += assoc.f_tn[i];
+            f_vn[i] += assoc.f_vn[i];
+        }
+        for k in 0..(nc * nc) {
+            f_nn[k] += assoc.f_nn[k];
+        }
+        cp.p -= rt * assoc.f_v;
+        cp.p_v -= rt * assoc.f_vv;
+        cp.p_t -= RGAS * assoc.f_v + rt * assoc.f_tv;
+        if need_p_n {
+            for (dst, &afvn) in cp.p_n.iter_mut().zip(assoc.f_vn.iter()) {
+                *dst -= rt * afvn;
+            }
+        }
+        Ok((
+            CpaHelmholtz {
+                f: cubic.f + assoc.f,
+                f_t: cubic.f_t + assoc.f_t,
+                f_v: cubic.f_v + assoc.f_v,
+                f_n,
+                f_tt: cubic.f_tt + assoc.f_tt,
+                f_tv: cubic.f_tv + assoc.f_tv,
+                f_tn,
+                f_vv: cubic.f_vv + assoc.f_vv,
+                f_vn,
+                f_nn,
+                x_k: assoc.x_k,
+            },
+            cp.p,
+            cp.p_v,
+            cp.p_t,
+            cp.p_n,
+        ))
+    }
+
     /// Residual Helmholtz energy terms `(a_cubic, a_assoc, a_res)` at molar
     /// density `rho` [mol / m^3].
     pub fn helmholtz_terms(&self, rho: f64) -> Result<(f64, f64, f64)> {
@@ -1772,21 +1831,7 @@ impl<'a> PreparedCpa<'a> {
         let v_unit = 1.0 / rho;
         let t = self.temperature;
         let rt = RGAS * t;
-        let h = self.residual_helmholtz_tv_unit(v_unit)?;
-
-        let (p, dp_dv, dp_dt) = if self
-            .cubic_state
-            .translation()
-            .is_some_and(|tr| tr.c.abs() > 0.1 * v_unit)
-        {
-            let jet = self.pressure_and_derivatives_unit(v_unit)?;
-            (jet.pressure, jet.dp_dv, jet.dp_dt)
-        } else {
-            let p = rho * rt - rt * h.f_v;
-            let dp_dv = -rho * rho * rt - rt * h.f_vv;
-            let dp_dt = rho * RGAS - RGAS * h.f_v - rt * h.f_tv;
-            (p, dp_dv, dp_dt)
-        };
+        let (h, p, dp_dv, dp_dt, _) = self.residual_helmholtz_and_pressure_unit(v_unit, false)?;
         let z = p / (rho * rt);
         let dp_drho = -dp_dv / (rho * rho);
 
@@ -1857,15 +1902,18 @@ impl<'a> PreparedCpa<'a> {
         positive(pressure_target, "pressure target")?;
         let eos_min = self.eos_min_molar_volume();
         let c_shift = self.cubic_state.volume_shift_c();
+        let physical_boundary_active = c_shift > eos_min;
         let v_eos_pole = eos_min.max(c_shift);
         let v_pole = (eos_min - c_shift).max(0.0);
         // Active lower bound respecting both V_eos > eos_min and V > 0.
-        let v_min = (eos_min * (1.0 + 1.0e-12) - c_shift)
-            .max(16.0 * f64::EPSILON * v_eos_pole.max(1.0e-30));
+        let v_min =
+            (eos_min * (1.0 + 1.0e-12) - c_shift).max(4.0 * f64::EPSILON * v_eos_pole.max(1.0e-30));
 
         // Shared validation rule applied on every volume exit: positive domain,
-        // positive evaluated pressure, mechanical stability, and conditioning-
-        // aware relative pressure closure (never exceeding 1e-6 relative error).
+        // positive evaluated pressure, mechanical stability, conditioning-aware
+        // relative pressure closure (never exceeding 1e-6 relative error), and
+        // an interior-root check whenever the physical V > 0 boundary is active
+        // so clipped boundary iterates for roots outside V > 0 are rejected.
         let is_valid_root = |v: f64, jet: &CpaPressureJet| -> bool {
             let v_eos = v + c_shift;
             if !v.is_finite()
@@ -1878,6 +1926,15 @@ impl<'a> PreparedCpa<'a> {
                 || jet.dp_dv >= 0.0
             {
                 return false;
+            }
+            if physical_boundary_active {
+                let v_pred = v - (jet.pressure - pressure_target) / jet.dp_dv;
+                if !v_pred.is_finite() || v_pred <= 0.0 || (v_pred + c_shift) <= c_shift {
+                    return false;
+                }
+                if v <= v_min * (1.0 + 1.0e-12) && jet.pressure < pressure_target {
+                    return false;
+                }
             }
             let v_scale = v.abs().max(v_eos.abs());
             let cond_floor = 64.0 * f64::EPSILON * (jet.dp_dv.abs() * v_scale).max(pressure_target);
@@ -1899,6 +1956,14 @@ impl<'a> PreparedCpa<'a> {
                 if !jet.dp_dv.is_finite() || jet.dp_dv == 0.0 {
                     break;
                 }
+                if physical_boundary_active
+                    && is_liquid
+                    && v <= v_min * (1.0 + 1.0e-12)
+                    && jet.dp_dv < 0.0
+                    && diff < 0.0
+                {
+                    break;
+                }
                 let dv = -diff / jet.dp_dv;
                 let v_scale = v.abs().max((v + c_shift).abs());
                 if dv.abs() <= 4.0 * f64::EPSILON * v_scale {
@@ -1910,7 +1975,11 @@ impl<'a> PreparedCpa<'a> {
                     dv.clamp(-0.5 * v, 0.8 * v)
                 };
                 if v + step <= v_min {
-                    step = 0.5 * (v_min - v);
+                    step = if physical_boundary_active && v <= 2.0 * v_min {
+                        v_min - v
+                    } else {
+                        0.5 * (v_min - v)
+                    };
                 }
                 let cand = (v + step).max(v_min);
                 let cand_jet = self.pressure_and_derivatives_unit(cand)?;
@@ -2077,14 +2146,17 @@ impl<'a> PreparedCpa<'a> {
         let v_liq_0 = if eos_min * 1.12 > c_shift {
             (eos_min * 1.12 - c_shift).max(v_min * 1.01)
         } else if let Ok(jet_lo) = self.pressure_and_derivatives_unit(v_min)
-            && jet_lo.pressure > pressure_target
             && jet_lo.dp_dv < 0.0
         {
-            let step = -(jet_lo.pressure - pressure_target) / jet_lo.dp_dv;
-            if step.is_finite() && step > 0.0 {
-                (v_min + step).min((v_eos_hi - c_shift).max(v_min * 2.0))
+            if jet_lo.pressure > pressure_target {
+                let step = -(jet_lo.pressure - pressure_target) / jet_lo.dp_dv;
+                if step.is_finite() && step > 0.0 {
+                    (v_min + step).min((v_eos_hi - c_shift).max(v_min * 2.0))
+                } else {
+                    (1.0e-6 * v_eos_pole).max(v_min * 10.0)
+                }
             } else {
-                (1.0e-6 * v_eos_pole).max(v_min * 10.0)
+                v_min
             }
         } else {
             (1.0e-6 * v_eos_pole).max(v_min * 10.0)

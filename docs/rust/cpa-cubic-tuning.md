@@ -102,9 +102,12 @@ jobs of `.github/workflows/rust.yml`.
   - Single-root CPA liquid recovery (280 K / 500 kPa pure `H2O` for `Liquid`,
     `Vapor`, and `MinimumGibbs`), positive-pressure conditioning-aware closure
     at ultra-low pressures (300 K / `1e-8 Pa` and 500 K / `1e-10 Pa`), active
-    translated physical-volume boundary recovery (`c = 1.7948982543002408e-5`,
-    `V = 1e-13 m^3/mol`), and prepared saturation temperature mismatch
-    re-preparation.
+    translated physical-volume boundary recovery on both sides of `P_limit`
+    (`c = 1.7948982543002408e-5`, interior `V = 1e-13 m^3/mol` and `P_limit - 0.001/-0.005 Pa`
+    liquid roots vs sole-vapor fallback at `P_limit + 0.001/+0.005 Pa`),
+    EOS-coordinate cancellation-free `P_n` / partial molar volume extensivity
+    and binary shifted CPA FD/Gibbs-Duhem checks, and prepared saturation
+    temperature mismatch re-preparation.
   - Euler homogeneity (`F = sum_i n_i F_n[i] + V F_V`), scaling invariance from
     `1e-140` to `1e12` mol (`calc_bmix_cubic` down to `5e-201` mol), and exact
     zero-mole infinite-dilution `X_k` / `F_n` limits.
@@ -132,18 +135,18 @@ EOS-volume scanning, and safeguarded Newton-bisection bound fallback latency:
 
 | Benchmark | Median | Min | Max | Raw Checksum |
 |---|---:|---:|---:|---:|
-| `cpa_h2o_pressure_and_derivs` | 2.76 us | 2.68 us | 2.86 us | `5.054958e5` |
-| `cpa_h2o_state` | 3.95 us | 3.87 us | 4.14 us | `3.781296e6` |
-| `cpa_h2o_280k_vol_liquid` (direct root) | 21.05 us | 20.96 us | 22.43 us | `8.851706e3` |
-| `cpa_h2o_280k_vol_vapor` (one-root fallback) | 146.65 us | 137.19 us | 201.52 us | `1.770341e3` |
-| `cpa_h2o_280k_vol_min_gibbs` (one-root fallback) | 152.35 us | 146.59 us | 159.48 us | `1.770341e3` |
-| `cpa_bin_tvn_prepared` (10-block TVN) | 6.59 us | 6.27 us | 6.68 us | `-1.025117e5` |
-| `cpa_bin_state_tp` (root + full TP derivs) | 43.11 us | 42.52 us | 43.95 us | `1.412377e5` |
-| `cpa_hv2_tvn_prepared` | 6.43 us | 6.26 us | 6.48 us | `-1.959235e6` |
-| `cubic_hvws_prepare_tvn` (analytic Q) | 1.32 us | 1.29 us | 1.36 us | `-1.180066e4` |
-| `cubic_vtpr_prepare_tvn` (`s = 4/3`) | 3.52 us | 3.51 us | 3.73 us | `-4.150228e4` |
-| `cubic_umr_prepare_tvn` (`s = 2.0`) | 3.72 us | 3.65 us | 3.82 us | `-2.464302e4` |
-| `apparent_tp_lnfug_3x5` | 0.26 us | 0.25 us | 0.27 us | `1.792586e5` |
+| `cpa_h2o_pressure_and_derivs` | 3.14 us | 3.10 us | 3.39 us | `5.054958e5` |
+| `cpa_h2o_state` | 4.79 us | 4.58 us | 6.09 us | `3.781296e6` |
+| `cpa_h2o_280k_vol_liquid` (direct root) | 30.20 us | 29.36 us | 31.41 us | `8.851706e3` |
+| `cpa_h2o_280k_vol_vapor` (one-root fallback) | 200.90 us | 187.96 us | 209.73 us | `1.770341e3` |
+| `cpa_h2o_280k_vol_min_gibbs` (one-root fallback) | 206.45 us | 200.55 us | 217.63 us | `1.770341e3` |
+| `cpa_bin_tvn_prepared` (10-block TVN) | 8.81 us | 8.29 us | 8.90 us | `-1.025117e5` |
+| `cpa_bin_state_tp` (root + full TP derivs) | 51.91 us | 49.24 us | 57.50 us | `1.412377e5` |
+| `cpa_hv2_tvn_prepared` | 8.45 us | 7.71 us | 9.14 us | `-1.959235e6` |
+| `cubic_hvws_prepare_tvn` (analytic Q) | 1.65 us | 1.53 us | 1.87 us | `-1.180066e4` |
+| `cubic_vtpr_prepare_tvn` (`s = 4/3`) | 4.47 us | 4.11 us | 5.38 us | `-4.150228e4` |
+| `cubic_umr_prepare_tvn` (`s = 2.0`) | 4.64 us | 4.47 us | 4.89 us | `-2.464302e4` |
+| `apparent_tp_lnfug_3x5` | 0.44 us | 0.43 us | 0.59 us | `1.792586e5` |
 
 ## Remaining gaps outside this PR
 

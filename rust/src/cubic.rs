@@ -139,6 +139,15 @@ pub struct PseudoCritical {
     pub compressibility: f64,
 }
 
+/// Unit-mole cubic pressure and its `(V, T, n)` derivatives evaluated directly
+/// in EOS coordinates `V_eos = V + C(T, n)` without `1/V` ideal-term cancellation.
+pub(crate) struct CubicPressureUnit {
+    pub p: f64,
+    pub p_v: f64,
+    pub p_t: f64,
+    pub p_n: Vec<f64>,
+}
+
 /// Complete 10-block reduced residual Helmholtz energy `F = A^res / (R T)` and
 /// all first and second `(T, V, n)` derivatives for a cubic equation of state.
 #[derive(Debug, Clone)]
@@ -2396,6 +2405,28 @@ impl PreparedState<'_> {
     /// and all first and second `(T, V, n)` derivatives on a unit-mole basis
     /// (`N = 1`, molar volume `v_unit [m^3/mol]`).
     pub fn residual_helmholtz_tv_unit(&self, v_unit: f64) -> Result<CubicHelmholtz> {
+        let (h, _) = self.residual_helmholtz_tv_unit_impl(v_unit, false, false)?;
+        Ok(h)
+    }
+
+    /// Combined 10-block reduced residual Helmholtz energy and cancellation-free
+    /// EOS-coordinate pressure derivatives `(P, P_V, P_T, optional P_n)` on a
+    /// unit-mole basis (`N = 1`, molar volume `v_unit [m^3/mol]`).
+    pub(crate) fn residual_helmholtz_and_pressure_tv_unit(
+        &self,
+        v_unit: f64,
+        need_p_n: bool,
+    ) -> Result<(CubicHelmholtz, CubicPressureUnit)> {
+        let (h, p) = self.residual_helmholtz_tv_unit_impl(v_unit, true, need_p_n)?;
+        Ok((h, p.expect("pressure output requested")))
+    }
+
+    fn residual_helmholtz_tv_unit_impl(
+        &self,
+        v_unit: f64,
+        need_pressure: bool,
+        need_p_n: bool,
+    ) -> Result<(CubicHelmholtz, Option<CubicPressureUnit>)> {
         self.volume_check(v_unit)?;
         let nc = self.count();
         let t = self.temperature;
@@ -2416,7 +2447,11 @@ impl PreparedState<'_> {
         // Repulsive + volume-shift term: F_rep = -N ln((V + C - B) / V)
         let w_t = c_t - mix.b_t;
         let w_tt = c_tt - mix.b_tt;
-        let f_rep = -((c - self.b) / v_unit).ln_1p();
+        let f_rep = if (c - self.b).abs() < 0.5 * v_unit {
+            -((c - self.b) / v_unit).ln_1p()
+        } else {
+            -(free / v_unit).ln()
+        };
         let f_rep_t = -inv_free * w_t;
         let f_rep_v = (c - self.b) / (v_unit * free);
         let f_rep_tt = inv_free2 * w_t * w_t - inv_free * w_tt;
@@ -2455,6 +2490,11 @@ impl PreparedState<'_> {
         let mut f_tn = vec![0.0; nc];
         let mut f_vn = vec![0.0; nc];
         let mut f_nn = vec![0.0; nc * nc];
+        let mut p_n = if need_pressure && need_p_n {
+            Vec::with_capacity(nc)
+        } else {
+            Vec::new()
+        };
 
         let mut w_i_vec = vec![0.0; nc];
         let mut alpha_i_vec = vec![0.0; nc];
@@ -2487,6 +2527,14 @@ impl PreparedState<'_> {
             f_tn[i] = (f_rep_t + inv_free2 * w_t * wi - inv_free * wit)
                 - (ait * i_val + ai * i_t + alpha_t * ii + alpha * iti);
             f_vn[i] = (f_rep_v + inv_free2 * wi) - (ai * i_ve + alpha * ivi);
+            if need_pressure && need_p_n {
+                // Exact EOS-coordinate dP_cubic/dn_i at constant (T, V) with
+                // translation chain rule, eliminating RT/V - RT*f_rep_v cancellation.
+                // Since free - (ci - bi) = v_unit + (c - ci) + (bi - b), writing
+                // the repulsive part directly avoids c - c cancellation when v << c.
+                let rep_pn = rt * inv_free2 * (v_unit + (c - ci) + (bi - self.b));
+                p_n.push(rep_pn + (mix.d_i[i] * i_ve + mix.d * ivi));
+            }
         }
 
         for i in 0..nc {
@@ -2515,18 +2563,31 @@ impl PreparedState<'_> {
             }
         }
 
-        Ok(CubicHelmholtz {
-            f,
-            f_t,
-            f_v,
-            f_n,
-            f_tt,
-            f_tv,
-            f_tn,
-            f_vv,
-            f_vn,
-            f_nn,
-        })
+        let pressure = if need_pressure {
+            let p = rt * inv_free + mix.d * i_ve;
+            let p_v = -rt * inv_free2 + mix.d * i_veve;
+            let p_t = R * inv_free + mix.d_t * i_ve - rt * inv_free2 * w_t
+                + mix.d * (i_veve * c_t + i_veb * mix.b_t);
+            Some(CubicPressureUnit { p, p_v, p_t, p_n })
+        } else {
+            None
+        };
+
+        Ok((
+            CubicHelmholtz {
+                f,
+                f_t,
+                f_v,
+                f_n,
+                f_tt,
+                f_tv,
+                f_tn,
+                f_vv,
+                f_vn,
+                f_nn,
+            },
+            pressure,
+        ))
     }
 
     /// Extensive mixture parameters `B(T, n)` (`[m^3]`) and `D(T, n)` (`[Pa m^6]`)

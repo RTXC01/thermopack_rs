@@ -1564,6 +1564,15 @@ impl<'a> PreparedCpa<'a> {
     }
 
     fn assoc_helmholtz_unit(&self, v_unit: f64) -> Result<AssociationHelmholtz> {
+        let (assoc, _) = self.assoc_helmholtz_unit_with_unshifted_vn(v_unit, false)?;
+        Ok(assoc)
+    }
+
+    fn assoc_helmholtz_unit_with_unshifted_vn(
+        &self,
+        v_unit: f64,
+        return_unshifted_vn: bool,
+    ) -> Result<(AssociationHelmholtz, Vec<f64>)> {
         let v_eos = self.eos_molar_volume(v_unit)?;
         let rdf_provider = CpaRdfProvider::new(self.model, v_eos, &self.mole_fractions)?;
         let mut assoc = association::assoc_helmholtz_all(
@@ -1573,6 +1582,11 @@ impl<'a> PreparedCpa<'a> {
             v_eos,
             &self.mole_fractions,
         )?;
+        let gvn_unshifted = if return_unshifted_vn {
+            assoc.f_vn.clone()
+        } else {
+            Vec::new()
+        };
         // Apply Peneloux chain rule for F^assoc(T, V + C(T, n), n) when volume
         // translation is enabled (matching `src/single_phase.f90:TV_CalcFres` +
         // `src/volume_shift.f90:vshift_F_terms`; the ideal `N ln(V/(V+C))` piece
@@ -1581,7 +1595,11 @@ impl<'a> PreparedCpa<'a> {
             let nc = self.model.num_components();
             let (ct, ctt) = (tr.ct, tr.ctt);
             let (gv, gtv, gvv) = (assoc.f_v, assoc.f_tv, assoc.f_vv);
-            let gvn = assoc.f_vn.clone();
+            let gvn = if return_unshifted_vn {
+                &gvn_unshifted
+            } else {
+                &assoc.f_vn.clone()
+            };
             for i in 0..nc {
                 let ci = tr.components[i].value;
                 let cit = tr.components[i].dt;
@@ -1599,7 +1617,7 @@ impl<'a> PreparedCpa<'a> {
                 assoc.f_t += gv * ct;
             }
         }
-        Ok(assoc)
+        Ok((assoc, gvn_unshifted))
     }
 
     /// Evaluate the 10-block reduced residual Helmholtz energy on a unit-mole
@@ -1683,7 +1701,8 @@ impl<'a> PreparedCpa<'a> {
             ));
         }
         let rt = RGAS * self.temperature;
-        let assoc = self.assoc_helmholtz_unit(v_unit)?;
+        let (assoc, gvn_unshifted) =
+            self.assoc_helmholtz_unit_with_unshifted_vn(v_unit, need_p_n)?;
         let nc = self.model.num_components();
         let mut f_n = cubic.f_n;
         let mut f_tn = cubic.f_tn;
@@ -1697,12 +1716,28 @@ impl<'a> PreparedCpa<'a> {
         for k in 0..(nc * nc) {
             f_nn[k] += assoc.f_nn[k];
         }
+        let p_v_assoc = -rt * assoc.f_vv;
         cp.p -= rt * assoc.f_v;
-        cp.p_v -= rt * assoc.f_vv;
+        cp.p_v += p_v_assoc;
         cp.p_t -= RGAS * assoc.f_v + rt * assoc.f_tv;
         if need_p_n {
-            for (dst, &afvn) in cp.p_n.iter_mut().zip(assoc.f_vn.iter()) {
-                *dst -= rt * afvn;
+            // Separate the association pressure's extensive scaling term
+            // (-p_v_assoc * v_unit) from composition and translation deviations
+            // using Euler's theorem (sum_k x_k g_vn[k] = -v_eos * g_vv) on the
+            // unshifted EOS derivative g_vn, avoiding c - c cancellation when
+            // v_unit ~ ulp(c).
+            let gvn_avg: f64 = self
+                .mole_fractions
+                .iter()
+                .zip(gvn_unshifted.iter())
+                .map(|(&xi, &gvni)| xi * gvni)
+                .sum();
+            let tr = self.cubic_state.translation();
+            let c_mix = tr.map_or(0.0, |t| t.c);
+            for (i, dst) in cp.p_n.iter_mut().enumerate() {
+                let ci = tr.map_or(0.0, |t| t.components[i].value);
+                *dst += -p_v_assoc * v_unit + p_v_assoc * (ci - c_mix)
+                    - rt * (gvn_unshifted[i] - gvn_avg);
             }
         }
         Ok((
@@ -1905,9 +1940,16 @@ impl<'a> PreparedCpa<'a> {
         let physical_boundary_active = c_shift > eos_min;
         let v_eos_pole = eos_min.max(c_shift);
         let v_pole = (eos_min - c_shift).max(0.0);
-        // Active lower bound respecting both V_eos > eos_min and V > 0.
-        let v_min =
-            (eos_min * (1.0 + 1.0e-12) - c_shift).max(4.0 * f64::EPSILON * v_eos_pole.max(1.0e-30));
+        // Active lower bound respecting both V_eos > eos_min and V > 0:
+        // when the physical boundary V > 0 is active (c > eos_min), start at
+        // the very first admissible representable EOS volume `c.next_up() - c`
+        // so every representable dense root (`k >= 1` ULPs above `c`) stays in domain.
+        let v_min = if physical_boundary_active {
+            let v_first = c_shift.next_up() - c_shift;
+            (eos_min * (1.0 + 1.0e-12) - c_shift).max(v_first.max(f64::MIN_POSITIVE))
+        } else {
+            (eos_min * (1.0 + 1.0e-12) - c_shift).max(4.0 * f64::EPSILON * v_eos_pole.max(1.0e-30))
+        };
 
         // Shared validation rule applied on every volume exit: positive domain,
         // positive evaluated pressure, mechanical stability, conditioning-aware
@@ -1928,11 +1970,11 @@ impl<'a> PreparedCpa<'a> {
                 return false;
             }
             if physical_boundary_active {
-                let v_pred = v - (jet.pressure - pressure_target) / jet.dp_dv;
-                if !v_pred.is_finite() || v_pred <= 0.0 || (v_pred + c_shift) <= c_shift {
+                if v <= v_min * (1.0 + 1.0e-12) && jet.pressure < pressure_target {
                     return false;
                 }
-                if v <= v_min * (1.0 + 1.0e-12) && jet.pressure < pressure_target {
+                let v_pred = v - (jet.pressure - pressure_target) / jet.dp_dv;
+                if !v_pred.is_finite() || v_pred <= 0.0 || (v_pred + c_shift) <= c_shift {
                     return false;
                 }
             }
@@ -1965,8 +2007,14 @@ impl<'a> PreparedCpa<'a> {
                     break;
                 }
                 let dv = -diff / jet.dp_dv;
-                let v_scale = v.abs().max((v + c_shift).abs());
-                if dv.abs() <= 4.0 * f64::EPSILON * v_scale {
+                let v_eos = v + c_shift;
+                let v_scale = v.abs().max(v_eos.abs());
+                let step_floor = if physical_boundary_active {
+                    0.25 * (v_eos.next_up() - v_eos)
+                } else {
+                    4.0 * f64::EPSILON * v_scale
+                };
+                if dv.abs() <= step_floor {
                     break;
                 }
                 let mut step = if is_liquid {
@@ -1982,6 +2030,9 @@ impl<'a> PreparedCpa<'a> {
                     };
                 }
                 let cand = (v + step).max(v_min);
+                if cand == v {
+                    break;
+                }
                 let cand_jet = self.pressure_and_derivatives_unit(cand)?;
                 if (cand_jet.pressure - pressure_target).abs() > diff.abs()
                     && (jet.dp_dv > 0.0 || cand_jet.dp_dv > 0.0)
@@ -2095,8 +2146,14 @@ impl<'a> PreparedCpa<'a> {
                 if f.abs() <= tight_tol && is_valid_root(cur_v, &cur_jet) {
                     return Some(cur_v);
                 }
-                let v_scale = cur_v.abs().max((cur_v + c_shift).abs());
-                if (b - a) <= 4.0 * f64::EPSILON * v_scale {
+                let v_eos = cur_v + c_shift;
+                let v_scale = cur_v.abs().max(v_eos.abs());
+                let bracket_floor = if physical_boundary_active {
+                    0.5 * (v_eos.next_up() - v_eos)
+                } else {
+                    4.0 * f64::EPSILON * v_scale
+                };
+                if (b - a) <= bracket_floor {
                     break;
                 }
                 let mut next = if cur_jet.dp_dv.is_finite() && cur_jet.dp_dv < 0.0 {
@@ -2173,12 +2230,24 @@ impl<'a> PreparedCpa<'a> {
                 .or_else(|| bracket_root_range(v_eos_lo, v_eos_hi, false))
         };
 
+        let canonicalize = |v: f64| -> f64 {
+            if physical_boundary_active && v < c_shift {
+                let v_canon = (v + c_shift) - c_shift;
+                if v_canon > 0.0 && (v_canon + c_shift) > eos_min {
+                    return v_canon;
+                }
+            }
+            v
+        };
+
         match phase {
             Phase::Vapor => find_vapor()
                 .or_else(find_liquid)
+                .map(canonicalize)
                 .ok_or(Error::NotConverged("CPA volume root")),
             Phase::Liquid => find_liquid()
                 .or_else(find_vapor)
+                .map(canonicalize)
                 .ok_or(Error::NotConverged("CPA volume root")),
             Phase::MinimumGibbs => {
                 let liq_direct = solve_from(v_liq_0, true).ok();
@@ -2201,17 +2270,17 @@ impl<'a> PreparedCpa<'a> {
                 match (liq, vap) {
                     (Some(vl), Some(vv)) => {
                         if (vl - vv).abs() <= 1.0e-7 * vl.max(vv) {
-                            return Ok(vl);
+                            return Ok(canonicalize(vl));
                         }
                         let st_l = self.state(1.0 / vl)?;
                         let st_v = self.state(1.0 / vv)?;
                         if st_l.g_residual <= st_v.g_residual {
-                            Ok(vl)
+                            Ok(canonicalize(vl))
                         } else {
-                            Ok(vv)
+                            Ok(canonicalize(vv))
                         }
                     }
-                    (Some(v), None) | (None, Some(v)) => Ok(v),
+                    (Some(v), None) | (None, Some(v)) => Ok(canonicalize(v)),
                     (None, None) => Err(Error::NotConverged("CPA volume root")),
                 }
             }

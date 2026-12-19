@@ -2302,21 +2302,20 @@ fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundar
         .state_tp(300.0, jet_target.pressure, &[1.0], Phase::Liquid)
         .unwrap();
     assert!(st_liq.compressibility_factor.value > 0.0 && st_liq.volume < 1.0e-11);
-    // Round 3 Finding #2: pure-fluid extensivity & extensive-volume centered FD at V=1e-13.
-    // Note: at V = 1e-13 and c = 1.795e-5, ulp(v_eos)/V ~ 3.4e-8 sets the f64 conditioning floor.
+    // Round 3/4 Finding #2: pure-fluid extensivity & extensive-volume centered FD at V=1e-13.
     assert_close(
         "translated boundary pure extensivity V_bar/v",
         st_liq.specific_volume.dn[0] / st_liq.volume,
         1.0,
-        1e-6,
-        1e-6,
+        1e-12,
+        1e-12,
     );
     assert_close(
         "translated boundary pure Gibbs-Duhem dlnphi_dn",
         st_liq.ln_fugacity.dn[0],
         0.0,
-        1e-6,
-        1e-6,
+        1e-10,
+        1e-10,
     );
     let dn = 1.0e-5;
     let st_p = shifted
@@ -2339,8 +2338,74 @@ fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundar
         "expected vapor root at high volume, got {v_vap:e}"
     );
 
-    // Round 3 Finding #1: test both sides of P_limit = P_unshifted(V = c_large)
-    // using the same evaluator.
+    // Round 4 Findings #1 & #2: all first eight representable EOS volumes
+    // v = k * (c_large.next_up() - c_large), k = 1..=8, must be recovered by
+    // both Liquid and MinimumGibbs (lower residual Gibbs than vapor) and preserve
+    // normalized pure-fluid extensivity V_bar/V == 1 without c - c cancellation.
+    let c_ulp = c_large.next_up() - c_large;
+    for k in 1..=8usize {
+        let v_k = (k as f64) * c_ulp;
+        let jet_k = prep_s.pressure_and_derivatives(1.0 / v_k).unwrap();
+        assert!(jet_k.pressure > 0.0 && jet_k.dp_dv < 0.0);
+        let p_k = jet_k.pressure;
+
+        let v_liq_k = prep_s.volume(p_k, Phase::Liquid).unwrap();
+        let v_mg_k = prep_s.volume(p_k, Phase::MinimumGibbs).unwrap();
+        let v_vap_k = prep_s.volume(p_k, Phase::Vapor).unwrap();
+        assert_close(
+            &format!("first-8 representable k={k} Liquid V"),
+            v_liq_k,
+            v_k,
+            0.25 * c_ulp,
+            1e-9,
+        );
+        assert_close(
+            &format!("first-8 representable k={k} MinimumGibbs V"),
+            v_mg_k,
+            v_k,
+            0.25 * c_ulp,
+            1e-9,
+        );
+        assert!(
+            v_vap_k > 1.0e-2,
+            "first-8 representable k={k} expected vapor root > 1e-2, got {v_vap_k:e}"
+        );
+        let jet_liq_k = prep_s.pressure_and_derivatives(1.0 / v_liq_k).unwrap();
+        assert_close(
+            &format!("first-8 representable k={k} Liquid P closure"),
+            jet_liq_k.pressure,
+            p_k,
+            1e-6,
+            1e-9,
+        );
+
+        let st_k = shifted.state_tp(300.0, p_k, &[1.0], Phase::Liquid).unwrap();
+        assert_close(
+            &format!("first-8 representable k={k} pure extensivity V_bar/V"),
+            st_k.specific_volume.dn[0] / st_k.volume,
+            1.0,
+            1e-12,
+            1e-12,
+        );
+        let h_n = 1.0e-5;
+        let vp_k = shifted
+            .volume_tp(300.0, p_k, &[1.0 + h_n], Phase::Liquid)
+            .unwrap();
+        let vm_k = shifted
+            .volume_tp(300.0, p_k, &[1.0 - h_n], Phase::Liquid)
+            .unwrap();
+        let fd_ratio = (((1.0 + h_n) * vp_k - (1.0 - h_n) * vm_k) / (2.0 * h_n)) / st_k.volume;
+        assert_close(
+            &format!("first-8 representable k={k} extensive-V FD/V"),
+            fd_ratio,
+            1.0,
+            1e-7,
+            1e-7,
+        );
+    }
+
+    // Round 3/4 Finding #1: test at, adjacent to, and on both sides of
+    // P_limit = P_unshifted(V = c_large) using the same evaluator.
     let unshifted_prep = h2o.prepare(300.0, &[1.0]).unwrap();
     let limit_jet = unshifted_prep
         .pressure_and_derivatives(1.0 / c_large)
@@ -2348,19 +2413,25 @@ fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundar
     let p_limit = limit_jet.pressure;
     assert!(p_limit > 0.0 && limit_jet.dp_dv < 0.0);
 
-    // Above P_limit: dense root lies outside V > 0; Liquid, Vapor, and MinimumGibbs
-    // must all reject the clipped boundary floor and return the sole vapor root.
-    for delta in [0.001, 0.005] {
-        let p_above = p_limit + delta;
+    // At/above P_limit (including limit.next_down(), which is strictly above P(c.next_up())):
+    // no representable dense root exists in V > 0; Liquid, Vapor, and MinimumGibbs
+    // must all reject the boundary floor and return the sole vapor root.
+    for (label, p_above) in [
+        ("P_limit.next_down()", p_limit.next_down()),
+        ("P_limit", p_limit),
+        ("P_limit.next_up()", p_limit.next_up()),
+        ("P_limit+0.001", p_limit + 0.001),
+        ("P_limit+0.005", p_limit + 0.005),
+    ] {
         let v_expected_vap = prep_s.volume(p_above, Phase::Vapor).unwrap();
         assert!(
             v_expected_vap > 1.0e-2,
-            "expected vapor root above P_limit+{delta}, got {v_expected_vap:e}"
+            "expected vapor root at {label}, got {v_expected_vap:e}"
         );
         for phase in [Phase::Liquid, Phase::MinimumGibbs, Phase::Vapor] {
             let v_got = prep_s.volume(p_above, phase).unwrap();
             assert_close(
-                &format!("above P_limit+{delta} {phase:?} returns sole vapor root"),
+                &format!("at/above {label} {phase:?} returns sole vapor root"),
                 v_got,
                 v_expected_vap,
                 1e-12,
@@ -2369,7 +2440,7 @@ fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundar
             let jet = prep_s.pressure_and_derivatives(1.0 / v_got).unwrap();
             assert!(jet.pressure > 0.0 && jet.dp_dv < 0.0);
             assert_close(
-                &format!("above P_limit+{delta} {phase:?} P closure"),
+                &format!("at/above {label} {phase:?} P closure"),
                 jet.pressure,
                 p_above,
                 1e-4,
@@ -2412,8 +2483,8 @@ fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundar
             &format!("below P_limit-{delta} pure extensivity V_bar/v"),
             st_b.specific_volume.dn[0] / st_b.volume,
             1.0,
-            2e-3,
-            2e-3,
+            1e-12,
+            1e-12,
         );
         let v_vap_b = prep_s.volume(p_below, Phase::Vapor).unwrap();
         assert!(

@@ -2496,6 +2496,8 @@ impl PreparedState<'_> {
             Vec::new()
         };
 
+        let p_v_cubic = -rt * inv_free2 + mix.d * i_veve;
+
         let mut w_i_vec = vec![0.0; nc];
         let mut alpha_i_vec = vec![0.0; nc];
         let mut i_i_vec = vec![0.0; nc];
@@ -2528,12 +2530,16 @@ impl PreparedState<'_> {
                 - (ait * i_val + ai * i_t + alpha_t * ii + alpha * iti);
             f_vn[i] = (f_rep_v + inv_free2 * wi) - (ai * i_ve + alpha * ivi);
             if need_pressure && need_p_n {
-                // Exact EOS-coordinate dP_cubic/dn_i at constant (T, V) with
-                // translation chain rule, eliminating RT/V - RT*f_rep_v cancellation.
-                // Since free - (ci - bi) = v_unit + (c - ci) + (bi - b), writing
-                // the repulsive part directly avoids c - c cancellation when v << c.
-                let rep_pn = rt * inv_free2 * (v_unit + (c - ci) + (bi - self.b));
-                p_n.push(rep_pn + (mix.d_i[i] * i_ve + mix.d * ivi));
+                // Separate extensive scaling (-p_v_cubic * v_unit) from
+                // translation and composition deviations using Euler's theorem
+                // (2*i_ve + v_eos*i_veve + b*i_veb = 0) so pure-fluid extensivity
+                // has zero c - c cancellation even when v_unit ~ ulp(c).
+                p_n.push(
+                    -p_v_cubic * v_unit
+                        + p_v_cubic * (ci - c)
+                        + (rt * inv_free2 + mix.d * i_veb) * (bi - self.b)
+                        + (mix.d_i[i] - 2.0 * mix.d) * i_ve,
+                );
             }
         }
 

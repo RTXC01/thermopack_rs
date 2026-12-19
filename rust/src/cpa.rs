@@ -1937,16 +1937,13 @@ impl<'a> PreparedCpa<'a> {
         positive(pressure_target, "pressure target")?;
         let eos_min = self.eos_min_molar_volume();
         let c_shift = self.cubic_state.volume_shift_c();
-        let physical_boundary_active = c_shift > eos_min;
+        let physical_boundary_active = c_shift >= eos_min;
         let v_eos_pole = eos_min.max(c_shift);
         let v_pole = (eos_min - c_shift).max(0.0);
-        // Active lower bound respecting both V_eos > eos_min and V > 0:
-        // when the physical boundary V > 0 is active (c > eos_min), start at
-        // the very first admissible representable EOS volume `c.next_up() - c`
-        // so every representable dense root (`k >= 1` ULPs above `c`) stays in domain.
+        // At the physical boundary, the next EOS volume above the shift
+        // is both positive in physical volume and strictly above the EOS pole.
         let v_min = if physical_boundary_active {
-            let v_first = c_shift.next_up() - c_shift;
-            (eos_min * (1.0 + 1.0e-12) - c_shift).max(v_first.max(f64::MIN_POSITIVE))
+            c_shift.next_up() - c_shift
         } else {
             (eos_min * (1.0 + 1.0e-12) - c_shift).max(4.0 * f64::EPSILON * v_eos_pole.max(1.0e-30))
         };
@@ -2061,7 +2058,11 @@ impl<'a> PreparedCpa<'a> {
             }
         };
 
-        let v_eos_lo = (eos_min * (1.0 + 1.0e-12)).max(c_shift + v_min);
+        let v_eos_lo = if physical_boundary_active {
+            c_shift.next_up()
+        } else {
+            (eos_min * (1.0 + 1.0e-12)).max(c_shift + v_min)
+        };
         let v_eos_hi = ((RGAS * self.temperature / pressure_target).max(v_eos_lo * 100.0)) * 4.0;
 
         // Bracket in EOS volume coordinates `v_eos` respecting both `v_eos > eos_min`
@@ -2108,8 +2109,13 @@ impl<'a> PreparedCpa<'a> {
                 let (mut hi_v, mut hi_jet) = eval_eos(eos_end)?;
                 let mut hi_f = hi_jet.pressure - pressure_target;
                 for k in (0..steps).rev() {
-                    let frac = k as f64 / steps as f64;
-                    let lo_eos = (ln_lo + frac * (ln_hi - ln_lo)).exp();
+                    let lo_eos = if k == 0 {
+                        // A log/exp round trip can skip a representable endpoint.
+                        eos_start
+                    } else {
+                        let frac = k as f64 / steps as f64;
+                        (ln_lo + frac * (ln_hi - ln_lo)).exp()
+                    };
                     let Some((lo_v, lo_jet)) = eval_eos(lo_eos) else {
                         continue;
                     };

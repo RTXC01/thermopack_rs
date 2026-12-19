@@ -2193,6 +2193,39 @@ fn wong_sandler_guards_bmix_normalization_critical_rollback_and_cpa_vshift() {
 }
 
 #[test]
+fn cpa_volume_recovers_the_first_translated_root_near_the_covolume() {
+    let temperature = 300.0;
+    let composition = [1.0];
+    let mut model = Cpa::new(&["H2O"]).unwrap();
+    let covolume = model
+        .cubic()
+        .prepare(temperature, &composition)
+        .unwrap()
+        .eos_covolume();
+    model.set_volume_translation_enabled(true);
+    for shift in [covolume, covolume.next_up(), covolume * (1.0 + 5.0e-13)] {
+        model
+            .set_volume_shift_parameters(
+                0,
+                VolumeShiftParams {
+                    coefficients: [shift, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ci_type: TranslationKind::Constant,
+                },
+            )
+            .unwrap();
+        let prepared = model.prepare(temperature, &composition).unwrap();
+        let volume = shift.next_up() - shift;
+        let jet = prepared.pressure_and_derivatives(volume.recip()).unwrap();
+        assert!(jet.pressure.is_finite() && jet.pressure > 0.0);
+        assert!(jet.dp_dv.is_finite() && jet.dp_dv < 0.0);
+        for phase in [Phase::Liquid, Phase::Vapor, Phase::MinimumGibbs] {
+            let actual = prepared.volume(jet.pressure, phase);
+            assert_eq!(actual.unwrap(), volume, "shift {shift:e}, phase {phase:?}");
+        }
+    }
+}
+
+#[test]
 fn cpa_volume_requires_positive_closing_pressure_and_respects_translated_boundary() {
     // Round 2 Finding #2: CPA root exits must require positive evaluated pressure
     // and conditioning-aware closure; never accept 0 Pa or negative-pressure liquid roots.

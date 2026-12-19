@@ -297,15 +297,23 @@ def verify_defect_poynting_dt_output(stdout):
 
 
 def verify_defect_spect_result(returncode, stdout, stderr):
-    # Upstream solidFluidEqSingleComp sets X(1)=log(p) instead of XX(1)=log(p), so it
-    # either fails (ierr /= 0 or abort) or returns an unclosed/corrupted pressure.
+    # Upstream solidFluidEqSingleComp sets X(1)=log(p) instead of XX(1)=log(p), leaving
+    # the solver iterate uninitialized and returning either ierr /= 0 or a corrupted
+    # finite pressure (~1.688 MPa instead of ~1.48 MPa at 216.8 K).
+    # Require returncode == 0 and a finite DEFECT_SPECT observation so missing runtimes,
+    # crashes, or NaN outputs fail closed.
     if returncode != 0:
-        return
+        raise RuntimeError(
+            f"DEFECT_SPECT exited with non-zero status {returncode}: stdout={stdout!r} stderr={stderr!r}"
+        )
     lines = [ln.strip().split() for ln in stdout.splitlines() if ln.strip().startswith("DEFECT_SPECT")]
     if len(lines) != 1 or len(lines[0]) != 4:
         raise RuntimeError(f"Unexpected DEFECT_SPECT output: {stdout!r} / {stderr!r}")
     ierr = int(lines[0][1])
+    t_out = float(lines[0][2])
     p_out = float(lines[0][3])
+    if not (math.isfinite(t_out) and math.isfinite(p_out)):
+        raise RuntimeError(f"Non-finite DEFECT_SPECT values: t={t_out!r}, p={p_out!r}")
     if ierr == 0 and abs(p_out - 1.48e6) < 1.0e5:
         raise RuntimeError(f"Expected specT bug to fail or diverge, got ierr={ierr}, p={p_out}")
 
@@ -315,8 +323,10 @@ def verify_defect_h2o_cp_output(stdout):
     if len(lines) != 1 or len(lines[0]) != 3:
         raise RuntimeError(f"Unexpected DEFECT_H2O_CP output: {stdout!r}")
     dhdt, fd = float(lines[0][1]), float(lines[0][2])
+    if not (math.isfinite(dhdt) and math.isfinite(fd)) or fd == 0.0:
+        raise RuntimeError(f"Invalid/non-finite DEFECT_H2O_CP values: dhdt={dhdt!r}, fd={fd!r}")
     ratio = dhdt / fd
-    if abs(ratio - 0.01801528) > 1.0e-4:
+    if not math.isfinite(ratio) or abs(ratio - 0.01801528) > 1.0e-4:
         raise RuntimeError(f"Expected sh2o_heat_capacity/FD ratio ~0.01801528, got {ratio}")
 
 
@@ -364,19 +374,30 @@ def self_test():
         raise AssertionError(f"Expected {fn.__name__}{args!r} to raise RuntimeError")
 
     must_reject(verify_defect_hydrate_tpx_output, "DEFECT_HYD_TPX 100.0 100.0\n")
+    must_reject(verify_defect_hydrate_tpx_output, "DEFECT_HYD_TPX nan 101.0\n")
     verify_defect_hydrate_tpx_output("DEFECT_HYD_TPX 100.0 101.0\n")
 
     must_reject(verify_defect_kihara_fallback_output, "DEFECT_KIHARA_FALLBACK 2.0e-7 1.0e-6\n")
+    must_reject(verify_defect_kihara_fallback_output, "DEFECT_KIHARA_FALLBACK nan 1.0e-2\n")
     verify_defect_kihara_fallback_output("DEFECT_KIHARA_FALLBACK 1.0e-3 1.0e-2\n")
 
     must_reject(verify_defect_poynting_dt_output, "DEFECT_POYNTING_DT 10.0 10.0\n")
+    must_reject(verify_defect_poynting_dt_output, "DEFECT_POYNTING_DT 10.0 nan\n")
     verify_defect_poynting_dt_output("DEFECT_POYNTING_DT 10.0 10.1\n")
 
+    must_reject(verify_defect_spect_result, 127, "", "missing runtime")
+    must_reject(verify_defect_spect_result, 1, "", "abort")
+    must_reject(verify_defect_spect_result, 0, "DEFECT_SPECT 0 216.8 nan\n", "")
+    must_reject(verify_defect_spect_result, 0, "DEFECT_SPECT 0 nan 1.688e6\n", "")
+    must_reject(verify_defect_spect_result, 0, "DEFECT_SPECT 0 216.8 inf\n", "")
     must_reject(verify_defect_spect_result, 0, "DEFECT_SPECT 0 216.8 1.48e6\n", "")
+    verify_defect_spect_result(0, "DEFECT_SPECT 0 216.8 1.6882539e6\n", "")
     verify_defect_spect_result(0, "DEFECT_SPECT 2 216.8 1.0\n", "")
-    verify_defect_spect_result(1, "", "abort")
 
     must_reject(verify_defect_h2o_cp_output, "DEFECT_H2O_CP 35.0 35.0\n")
+    must_reject(verify_defect_h2o_cp_output, "DEFECT_H2O_CP nan 35.0\n")
+    must_reject(verify_defect_h2o_cp_output, "DEFECT_H2O_CP 0.6305348 nan\n")
+    must_reject(verify_defect_h2o_cp_output, "DEFECT_H2O_CP 0.6305348 0.0\n")
     verify_defect_h2o_cp_output("DEFECT_H2O_CP 0.6305348 35.0\n")
 
     all_cases = list(cases())

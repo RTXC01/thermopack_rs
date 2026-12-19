@@ -204,19 +204,25 @@ fn main() {
         "CO2",
     )
     .unwrap();
-    let z_tern = [0.85, 0.10, 0.05];
-    let t_line = seos_tern
-        .three_phase_line_temperature(2.0e6, &z_tern, 0)
-        .unwrap()
-        .temperature;
+    let z_tern = [0.92, 0.056, 0.024];
+    let temps_vls = [212.9, 213.0, 213.1, 213.2, 213.3];
+    // Preflight: guarantee every benchmark temperature genuinely converges to 3-phase V+L+S.
+    for &t in &temps_vls {
+        let fl = seos_tern.vls_tp_flash(t, 3.0e6, &z_tern).unwrap();
+        assert_eq!(
+            fl.phases.len(),
+            3,
+            "benchmark state T={t} K must reach genuine 3-phase V+L+S"
+        );
+    }
     bench_ns(
         "vls_tp_flash_ternary_vls",
         rounds,
-        (1_000 / scale).max(10),
+        (500 / scale).max(10),
         |i| {
-            let t = t_line - 0.3 - (i % 5) as f64 * 0.1;
+            let t = temps_vls[i % temps_vls.len()];
             let fl = black_box(&seos_tern)
-                .vls_tp_flash(black_box(t), black_box(2.0e6), black_box(&z_tern))
+                .vls_tp_flash(black_box(t), black_box(3.0e6), black_box(&z_tern))
                 .unwrap();
             fl.solid_fraction() + fl.fugacity_residual
         },

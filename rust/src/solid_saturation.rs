@@ -999,13 +999,15 @@ impl<M: FluidSolidModel> SolidEos<M> {
 
         let mut g = vec![0.0; nc + 3];
         for i in 0..nc {
-            if z[i] > 0.0 {
-                g[i] = xvar[i] + fv.ln_phi[i] - fl.ln_phi[i];
-            }
+            g[i] = if z[i] > 0.0 {
+                xvar[i] + fv.ln_phi[i] - fl.ln_phi[i]
+            } else {
+                xvar[i]
+            };
         }
         g[nc] = y.iter().zip(&x).map(|(yi, xi)| yi - xi).sum();
         g[nc + 1] = if mode == ThreePhaseMode::Triple {
-            0.0
+            xvar[nc + 2]
         } else {
             xvar[s] - ln_s
         };
@@ -1145,11 +1147,13 @@ impl<M: FluidSolidModel> SolidEos<M> {
                 ThreePhaseMode::Triple | ThreePhaseMode::VarFluidDummy => {}
             }
             for i in 0..nc {
-                let mut v = 0.0;
-                for j in 0..nc {
-                    v += lnfugnv[i * nc + j] * dy_db[j] - lnfugnl[i * nc + j] * dx_db[j];
+                if z[i] > 0.0 {
+                    let mut v = 0.0;
+                    for j in 0..nc {
+                        v += lnfugnv[i * nc + j] * dy_db[j] - lnfugnl[i * nc + j] * dx_db[j];
+                    }
+                    jac[i * dim + nc + 2] = v;
                 }
-                jac[i * dim + nc + 2] = v;
             }
             jac[nc * dim + nc + 2] = dy_db.iter().zip(&dx_db).map(|(a, b)| a - b).sum();
             if beta > 0.5 {

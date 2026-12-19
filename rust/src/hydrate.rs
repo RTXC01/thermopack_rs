@@ -891,7 +891,14 @@ impl<M: FluidSolidModel> HydrateModel<M> {
             });
         }
 
-        let fug: Vec<f64> = tvn.ln_fugacity.iter().map(|&lf| lf.exp()).collect();
+        // Differentiate f_i = n_i * a_i directly using the unfloored prefactor
+        // a_i = (R * T / V) * exp(F_n[i]) and raw F_nn before any log floor so
+        // the limiting guest mole derivative df_i / dn_i = a_i is exact at n_i = 0.
+        let fug: Vec<f64> = n_fluid
+            .iter()
+            .zip(&tvn.fugacity_prefactor)
+            .map(|(&ni, &ai)| ni * ai)
+            .collect();
         let fug_t: Vec<f64> = fug
             .iter()
             .zip(&tvn.dln_fugacity_dt)
@@ -905,7 +912,11 @@ impl<M: FluidSolidModel> HydrateModel<M> {
         let mut fug_n = vec![0.0; nc * nc];
         for i in 0..nc {
             for j in 0..nc {
-                fug_n[i * nc + j] = fug[i] * tvn.dln_fugacity_dn[i * nc + j];
+                let mut df_ij = fug[i] * tvn.f_nn[i * nc + j];
+                if i == j {
+                    df_ij += tvn.fugacity_prefactor[i];
+                }
+                fug_n[i * nc + j] = df_ij;
             }
         }
 

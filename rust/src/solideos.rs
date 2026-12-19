@@ -94,6 +94,12 @@ pub struct TvnThermo {
     pub dln_fugacity_dn: Vec<f64>,
     /// Logarithm of fugacity coefficient `ln(phi_i) = F_n[i] - ln(Z)` from `thermo_tvp`.
     pub ln_phi_tvp: Vec<f64>,
+    /// Unfloored fugacity prefactor `a_i = (R * T / V) * exp(F_n[i])` (Pa/mol) such that
+    /// `f_i = n_i * a_i` smoothly down to `n_i = 0`.
+    pub fugacity_prefactor: Vec<f64>,
+    /// Residual Helmholtz mole Hessian `F_nn[i, j]` (row-major `nc x nc`, 1/mol^2) without
+    /// the ideal `1 / n_i` singularity.
+    pub f_nn: Vec<f64>,
 }
 
 /// Fluid equation-of-state interface required by solid, VLS, and hydrate models.
@@ -186,6 +192,10 @@ pub trait FluidSolidModel {
     /// Two-phase vapor-liquid TP flash at `(temperature, pressure, z)`.
     fn two_phase_tp_flash(&self, temperature: f64, pressure: f64, z: &[f64])
     -> Result<FlashResult>;
+
+    /// Test whether a homogeneous fluid of composition `z` is thermodynamically
+    /// stable against splitting into multiple fluid phases at `(temperature, pressure)`.
+    fn fluid_stability(&self, temperature: f64, pressure: f64, z: &[f64]) -> Result<bool>;
 
     /// Local mixture critical point `(Tc (K), vc (m^3/mol), Pc (Pa))` for composition `z`.
     fn mixture_critical_point(&self, z: &[f64]) -> Result<(f64, f64, f64)>;
@@ -285,6 +295,9 @@ impl<T: FluidSolidModel + ?Sized> FluidSolidModel for &T {
     ) -> Result<FlashResult> {
         (*self).two_phase_tp_flash(temperature, pressure, z)
     }
+    fn fluid_stability(&self, temperature: f64, pressure: f64, z: &[f64]) -> Result<bool> {
+        (*self).fluid_stability(temperature, pressure, z)
+    }
     fn mixture_critical_point(&self, z: &[f64]) -> Result<(f64, f64, f64)> {
         (*self).mixture_critical_point(z)
     }
@@ -367,6 +380,8 @@ fn build_tvn_thermo(
         vec![f64::NAN; nc]
     };
 
+    let fugacity_prefactor: Vec<f64> = f_n.iter().map(|&fni| (fni - sv).exp()).collect();
+
     Ok(TvnThermo {
         pressure,
         dp_dt,
@@ -377,11 +392,14 @@ fn build_tvn_thermo(
         dln_fugacity_dv,
         dln_fugacity_dn,
         ln_phi_tvp,
+        fugacity_prefactor,
+        f_nn: f_nn.to_vec(),
     })
 }
 
 fn resolve_cubic_phase(
     state: &crate::PreparedState<'_>,
+    temperature: f64,
     pressure: f64,
     phase: Phase,
 ) -> Result<(f64, Phase)> {
@@ -391,10 +409,19 @@ fn resolve_cubic_phase(
         Phase::Liquid => Phase::Liquid,
         Phase::Vapor => Phase::Vapor,
         Phase::MinimumGibbs => {
-            if count <= 1 || (v - roots[0]).abs() <= (v - roots[count - 1]).abs() {
-                Phase::Liquid
+            if count > 1 {
+                if (v - roots[0]).abs() <= (v - roots[count - 1]).abs() {
+                    Phase::Liquid
+                } else {
+                    Phase::Vapor
+                }
             } else {
-                Phase::Vapor
+                let z_fac = pressure * v / (R * temperature);
+                if z_fac > 0.5 {
+                    Phase::Vapor
+                } else {
+                    Phase::Liquid
+                }
             }
         }
     };
@@ -467,7 +494,7 @@ impl FluidSolidModel for Cubic {
         let nc = self.components().len();
         let (x, n_tot) = normalize_z(z, nc)?;
         let state = self.prepare(temperature, &x)?;
-        let (volume, resolved_phase) = resolve_cubic_phase(&state, pressure, phase)?;
+        let (volume, resolved_phase) = resolve_cubic_phase(&state, temperature, pressure, phase)?;
         let mut ln_phi = vec![0.0; nc];
         state.ln_fugacity_tp_into(pressure, volume, &mut ln_phi)?;
         if need_derivs {
@@ -709,6 +736,10 @@ impl FluidSolidModel for Cubic {
         Cubic::tp_flash(self, temperature, pressure, z)
     }
 
+    fn fluid_stability(&self, temperature: f64, pressure: f64, z: &[f64]) -> Result<bool> {
+        Ok(Cubic::stability(self, temperature, pressure, z)?.stable)
+    }
+
     fn mixture_critical_point(&self, z: &[f64]) -> Result<(f64, f64, f64)> {
         let cp = crate::mixture_critical::mixture_critical_point(self, z)?;
         Ok((cp.temperature, cp.volume, cp.pressure))
@@ -835,10 +866,21 @@ impl FluidSolidModel for Cpa {
                 let vl = prep.volume(pressure, Phase::Liquid).ok();
                 let vv = prep.volume(pressure, Phase::Vapor).ok();
                 match (vl, vv) {
-                    (Some(a), Some(b)) if (st.volume - b).abs() < (st.volume - a).abs() => {
-                        Phase::Vapor
+                    (Some(a), Some(b)) if (b - a).abs() > 1.0e-9 * b.max(a) => {
+                        if (st.volume - b).abs() < (st.volume - a).abs() {
+                            Phase::Vapor
+                        } else {
+                            Phase::Liquid
+                        }
                     }
-                    _ => Phase::Liquid,
+                    _ => {
+                        let z_fac = pressure * st.volume / (R * temperature);
+                        if z_fac > 0.5 {
+                            Phase::Vapor
+                        } else {
+                            Phase::Liquid
+                        }
+                    }
                 }
             }
         };
@@ -979,11 +1021,65 @@ impl FluidSolidModel for Cpa {
     }
 
     fn bubble_pressure(&self, temperature: f64, z: &[f64]) -> Result<MixtureSaturation> {
-        self.cubic().bubble_pressure(temperature, z)
+        let nc = self.num_components();
+        let (x, _) = normalize_z(z, nc)?;
+        let active: Vec<usize> = x
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v > 1.0e-15)
+            .map(|(i, _)| i)
+            .collect();
+        if active.len() == 1 {
+            let p = cpa_pure_saturation_pressure(self, active[0], temperature)?;
+            let vl = self.volume_tp(temperature, p, &x, Phase::Liquid)?;
+            let vv = self.volume_tp(temperature, p, &x, Phase::Vapor)?;
+            return Ok(MixtureSaturation {
+                kind: crate::SaturationKind::Bubble,
+                temperature,
+                pressure: p,
+                liquid: x.clone(),
+                vapor: x,
+                liquid_volume: vl,
+                vapor_volume: vv,
+                dpdt: f64::NAN,
+                iterations: 1,
+                fugacity_residual: 0.0,
+            });
+        }
+        Err(Error::Unsupported(
+            "CPA mixture bubble pressure is not yet implemented",
+        ))
     }
 
     fn dew_pressure(&self, temperature: f64, z: &[f64]) -> Result<MixtureSaturation> {
-        self.cubic().dew_pressure(temperature, z)
+        let nc = self.num_components();
+        let (x, _) = normalize_z(z, nc)?;
+        let active: Vec<usize> = x
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v > 1.0e-15)
+            .map(|(i, _)| i)
+            .collect();
+        if active.len() == 1 {
+            let p = cpa_pure_saturation_pressure(self, active[0], temperature)?;
+            let vl = self.volume_tp(temperature, p, &x, Phase::Liquid)?;
+            let vv = self.volume_tp(temperature, p, &x, Phase::Vapor)?;
+            return Ok(MixtureSaturation {
+                kind: crate::SaturationKind::Dew,
+                temperature,
+                pressure: p,
+                liquid: x.clone(),
+                vapor: x,
+                liquid_volume: vl,
+                vapor_volume: vv,
+                dpdt: f64::NAN,
+                iterations: 1,
+                fugacity_residual: 0.0,
+            });
+        }
+        Err(Error::Unsupported(
+            "CPA mixture dew pressure is not yet implemented",
+        ))
     }
 
     fn two_phase_tp_flash(
@@ -992,12 +1088,68 @@ impl FluidSolidModel for Cpa {
         pressure: f64,
         z: &[f64],
     ) -> Result<FlashResult> {
-        self.cubic().tp_flash(temperature, pressure, z)
+        positive(temperature, "temperature")?;
+        positive(pressure, "pressure")?;
+        let nc = self.num_components();
+        let (x, _) = normalize_z(z, nc)?;
+        let active_count = x.iter().filter(|&&v| v > 1.0e-15).count();
+        if active_count > 1 {
+            return Err(Error::Unsupported(
+                "CPA mixture VLE stability and phase-split flashes are not yet implemented",
+            ));
+        }
+        // Single-component CPA feed: resolve homogeneous phase directly under CPA
+        // via minimum-Gibbs root selection (never delegating to the non-associating cubic).
+        let fug = self.tp_fugacity(temperature, pressure, &x, Phase::MinimumGibbs, false)?;
+        let (phase, vapor_fraction, liquid_fraction, liquid_volume, vapor_volume) =
+            match fug.resolved_phase {
+                Phase::Vapor => (crate::FlashPhase::Vapor, 1.0, 0.0, None, Some(fug.volume)),
+                Phase::Liquid | Phase::MinimumGibbs => {
+                    (crate::FlashPhase::Liquid, 0.0, 1.0, Some(fug.volume), None)
+                }
+            };
+        Ok(FlashResult {
+            temperature,
+            pressure,
+            feed: x.clone(),
+            phase,
+            liquid: x.clone(),
+            vapor: x,
+            vapor_fraction,
+            liquid_fraction,
+            liquid_volume,
+            vapor_volume,
+            fugacity_residual: 0.0,
+            iterations: 0,
+        })
+    }
+
+    fn fluid_stability(&self, temperature: f64, pressure: f64, z: &[f64]) -> Result<bool> {
+        positive(temperature, "temperature")?;
+        positive(pressure, "pressure")?;
+        let nc = self.num_components();
+        let (x, _) = normalize_z(z, nc)?;
+        let active_count = x.iter().filter(|&&v| v > 1.0e-15).count();
+        if active_count > 1 {
+            return Err(Error::Unsupported(
+                "CPA mixture VLE stability analysis is not yet implemented",
+            ));
+        }
+        Ok(true)
     }
 
     fn mixture_critical_point(&self, z: &[f64]) -> Result<(f64, f64, f64)> {
-        let cp = crate::mixture_critical::mixture_critical_point(self.cubic(), z)?;
-        Ok((cp.temperature, cp.volume, cp.pressure))
+        let nc = self.num_components();
+        let (x, _) = normalize_z(z, nc)?;
+        let active_count = x.iter().filter(|&&v| v > 1.0e-15).count();
+        if active_count > 1 {
+            return Err(Error::Unsupported(
+                "CPA mixture critical point is not yet implemented",
+            ));
+        }
+        Err(Error::Unsupported(
+            "CPA critical point is not yet implemented",
+        ))
     }
 }
 
@@ -1618,10 +1770,9 @@ impl<M: FluidSolidModel> SolidEos<M> {
         for i in 0..nd {
             let comp_i: &[f64] = if nd == 1 { z } else { &compositions[i] };
             let fluid_phase = match phases[i] {
-                VlsPhase::Single => Phase::Liquid,
+                VlsPhase::Single | VlsPhase::MinimumGibbs => Phase::MinimumGibbs,
                 VlsPhase::Liquid => Phase::Liquid,
                 VlsPhase::Vapor => Phase::Vapor,
-                VlsPhase::MinimumGibbs => Phase::MinimumGibbs,
                 VlsPhase::Solid => {
                     return Err(Error::InvalidInput(
                         "is_forming_solid expects fluid phases only",

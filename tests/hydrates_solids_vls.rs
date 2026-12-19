@@ -10,7 +10,7 @@
 
 #![allow(clippy::excessive_precision)]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use thermopack_rs::hydrate::{
     HydrateModel, KiharaCellParam, calc_zero_kihara_integrand, kihara_integrand_diff,
@@ -24,8 +24,133 @@ use thermopack_rs::solid_saturation::{
     SolidSaturationSpecification, ThreePhaseMode, ThreePhaseSpec,
 };
 use thermopack_rs::solideos::{FluidSolidModel, SolidEos, solid_water_with_fluid_reference};
-use thermopack_rs::vls::{VlsPhase, VlsState, VlwsPhaseInput, inverse_phase_mapping_vlws};
-use thermopack_rs::{Cpa, CpaCubicKind, CpaOptions, Cubic, CubicKind, Phase};
+use thermopack_rs::vls::{
+    PhaseComposition, VlsPhase, VlsState, VlwsPhaseInput, inverse_phase_mapping_vlws,
+};
+use thermopack_rs::{Cpa, CpaCubicKind, CpaOptions, Cubic, CubicKind, Error, FlashPhase, Phase};
+
+const CANONICAL_FIXTURE: &str = include_str!("fixtures/hydrates_solids_vls.csv");
+const EXPECTED_HEADER: &str = "case_id;category;tag;values";
+const EXPECTED_CASE_COUNT: usize = 47;
+const EXPECTED_EMITTED_SCALARS: usize = 459;
+const EXPECTED_ASSERTED_SCALARS: usize = 446;
+
+struct FixtureRow {
+    case_id: String,
+    category: String,
+    values: Vec<f64>,
+}
+
+fn canonical_manifest() -> HashMap<String, (String, usize)> {
+    let mut lines = CANONICAL_FIXTURE.lines();
+    assert_eq!(lines.next(), Some(EXPECTED_HEADER));
+    let mut map = HashMap::new();
+    for row in lines {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = row.split(';').collect();
+        assert_eq!(cols.len(), 4);
+        let count = cols[3].split(',').count();
+        assert!(
+            map.insert(cols[0].to_string(), (cols[1].to_string(), count))
+                .is_none(),
+            "duplicate case in canonical fixture"
+        );
+    }
+    assert_eq!(map.len(), EXPECTED_CASE_COUNT);
+    map
+}
+
+fn parse_and_validate_fixture(text: &str) -> Result<(Vec<FixtureRow>, usize), String> {
+    let manifest = canonical_manifest();
+    let mut lines = text.lines();
+    let header = lines
+        .next()
+        .ok_or_else(|| "fixture is empty (missing header)".to_string())?;
+    if header != EXPECTED_HEADER {
+        return Err(format!(
+            "invalid fixture header: expected {EXPECTED_HEADER:?}, got {header:?}"
+        ));
+    }
+
+    let mut rows = Vec::with_capacity(manifest.len());
+    let mut seen = HashMap::new();
+    let mut emitted_scalars = 0usize;
+
+    for (line_no, row) in lines.enumerate() {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = row.split(';').collect();
+        if cols.len() != 4 {
+            return Err(format!(
+                "line {}: expected 4 columns, got {}",
+                line_no + 2,
+                cols.len()
+            ));
+        }
+        let (cid, cat, tag, vals_str) = (cols[0], cols[1], cols[2], cols[3]);
+        if cat != tag {
+            return Err(format!(
+                "{cid}: tag {tag:?} does not match category {cat:?}"
+            ));
+        }
+        let (exp_cat, exp_count) = manifest
+            .get(cid)
+            .ok_or_else(|| format!("unexpected case_id {cid:?} not in canonical manifest"))?;
+        if cat != exp_cat {
+            return Err(format!(
+                "{cid}: category mismatch (expected {exp_cat:?}, got {cat:?})"
+            ));
+        }
+        if seen.insert(cid.to_string(), ()).is_some() {
+            return Err(format!("duplicate case_id {cid:?}"));
+        }
+        let mut values = Vec::with_capacity(*exp_count);
+        for tok in vals_str.split(',') {
+            let v = tok
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| format!("{cid}: failed to parse scalar {tok:?}: {e}"))?;
+            if !v.is_finite() {
+                return Err(format!("{cid}: non-finite scalar {tok:?}"));
+            }
+            values.push(v);
+        }
+        if values.len() != *exp_count {
+            return Err(format!(
+                "{cid}: expected {exp_count} scalars, got {}",
+                values.len()
+            ));
+        }
+        emitted_scalars += values.len();
+        rows.push(FixtureRow {
+            case_id: cid.to_string(),
+            category: cat.to_string(),
+            values,
+        });
+    }
+
+    if rows.len() != manifest.len() {
+        let missing: Vec<&String> = manifest
+            .keys()
+            .filter(|k| !seen.contains_key(*k))
+            .take(5)
+            .collect();
+        return Err(format!(
+            "fixture row count mismatch: expected {}, got {} (sample missing: {missing:?})",
+            manifest.len(),
+            rows.len()
+        ));
+    }
+    if emitted_scalars != EXPECTED_EMITTED_SCALARS {
+        return Err(format!(
+            "emitted scalar count mismatch: expected {EXPECTED_EMITTED_SCALARS}, got {emitted_scalars}"
+        ));
+    }
+    Ok((rows, emitted_scalars))
+}
 
 fn assert_close(label: &str, actual: f64, expected: f64, rtol: f64, atol: f64) {
     assert!(
@@ -144,24 +269,15 @@ fn exact_source_hydrates_solids_vls() {
         Ok(path) => std::fs::read_to_string(path).unwrap(),
         Err(_) => include_str!("fixtures/hydrates_solids_vls.csv").to_string(),
     };
-    let mut seen = HashSet::new();
-    let mut checked = 0usize;
+    let (rows, emitted_scalars) = parse_and_validate_fixture(&text).unwrap();
+    assert_eq!(rows.len(), EXPECTED_CASE_COUNT);
+    assert_eq!(emitted_scalars, EXPECTED_EMITTED_SCALARS);
+    let mut asserted_scalars = 0usize;
 
-    for row in text.lines().skip(1) {
-        if row.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = row.split(';').collect();
-        assert_eq!(cols.len(), 4, "malformed row: {row}");
-        let cid = cols[0];
-        let cat = cols[1];
-        let tag = cols[2];
-        assert_eq!(cat, tag, "{cid}: tag mismatch");
-        assert!(seen.insert(cid.to_string()), "duplicate case_id {cid}");
-        let exp: Vec<f64> = cols[3]
-            .split(',')
-            .map(|v| v.trim().parse::<f64>().unwrap())
-            .collect();
+    for row in &rows {
+        let cid = row.case_id.as_str();
+        let cat = row.category.as_str();
+        let exp = &row.values;
         let parts: Vec<&str> = cid.split('|').collect();
 
         match cat {
@@ -171,18 +287,11 @@ fn exact_source_hydrates_solids_vls() {
                 let p: f64 = parts[7].parse().unwrap();
                 let z = parse_vec(parts[8]);
                 if eos.starts_with("CPA-") {
-                    run_solid_coupled_case(cid, build_cpa(comps, eos), solid_comp, t, p, &z, &exp);
+                    run_solid_coupled_case(cid, build_cpa(comps, eos), solid_comp, t, p, &z, exp);
                 } else {
-                    run_solid_coupled_case(
-                        cid,
-                        build_cubic(comps, eos),
-                        solid_comp,
-                        t,
-                        p,
-                        &z,
-                        &exp,
-                    );
+                    run_solid_coupled_case(cid, build_cubic(comps, eos), solid_comp, t, p, &z, exp);
                 }
+                asserted_scalars += if solid_comp == "CO2" { 14 } else { 12 };
             }
             "SOLID_FORMING" => {
                 let (comps, eos, solid_comp) = (parts[1], parts[2], parts[5]);
@@ -769,15 +878,57 @@ fn exact_source_hydrates_solids_vls() {
                     5e-2,
                 );
                 assert_close(&format!("{cid}:P_hi"), hi_pt.pressure, exp_hi_p, 1e-3, 1e3);
+                // HYDRATE_MAP asserts the 4 endpoint coordinates (T_lo, P_lo, T_hi, P_hi);
+                // adaptive point count (exp[0]) and midpoint (exp[3..5]) are emitted but not asserted.
+                asserted_scalars += 4;
             }
             other => panic!("unexpected category {other}"),
         }
-        checked += 1;
+        if cat != "SOLID_COUPLED" && cat != "HYDRATE_MAP" {
+            asserted_scalars += exp.len();
+        }
     }
+    assert_eq!(asserted_scalars, EXPECTED_ASSERTED_SCALARS);
+}
+
+#[test]
+fn fixture_manifest_rejects_missing_and_malformed_rows() {
+    // 1. Truncated 35-row fixture (missing hydrate curve and map rows) must fail closed.
+    let truncated: String = CANONICAL_FIXTURE
+        .lines()
+        .take(36)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        checked >= 35,
-        "expected at least 35 pinned cases, checked {checked}"
+        parse_and_validate_fixture(&truncated).is_err(),
+        "truncated 35-row fixture must be rejected"
     );
+
+    // 2. Wrong header must fail closed.
+    let bad_header = CANONICAL_FIXTURE.replacen(EXPECTED_HEADER, "id;cat;tag;vals", 1);
+    assert!(parse_and_validate_fixture(&bad_header).is_err());
+
+    // 3. Truncated scalar list on a single row must fail closed.
+    let mut lines: Vec<String> = CANONICAL_FIXTURE.lines().map(String::from).collect();
+    let orig = lines[1].clone();
+    let trimmed = orig.rsplit_once(',').unwrap().0.to_string();
+    lines[1] = trimmed;
+    assert!(parse_and_validate_fixture(&lines.join("\n")).is_err());
+
+    // 4. Non-finite scalar (`NaN`) must fail closed.
+    let mut nan_lines: Vec<String> = CANONICAL_FIXTURE.lines().map(String::from).collect();
+    let (prefix, _) = nan_lines[1].rsplit_once(',').unwrap();
+    nan_lines[1] = format!("{prefix},NaN");
+    assert!(parse_and_validate_fixture(&nan_lines.join("\n")).is_err());
+
+    // 5. Category / tag mismatch must fail closed.
+    let mut tag_lines: Vec<String> = CANONICAL_FIXTURE.lines().map(String::from).collect();
+    tag_lines[1] = tag_lines[1].replacen(
+        ";SOLID_COUPLED;SOLID_COUPLED;",
+        ";SOLID_COUPLED;VLS_SINGLE;",
+        1,
+    );
+    assert!(parse_and_validate_fixture(&tag_lines.join("\n")).is_err());
 }
 
 #[test]
@@ -891,9 +1042,11 @@ fn solid_saturation_jacobians_and_fixes_verified_by_fd() {
     assert_close("satSolid df_dp", r0.df_dp, fd_p, 1e-6, 1e-10);
     assert_close("satSolid exact df_dbs", r0.df_dbeta_sol, fd_b, 1e-6, 1e-8);
 
-    // 2. Three-phase Jacobian matches centered FD for VarFluid and VarSolid
+    // 2. Three-phase Jacobian matches centered FD for Triple, VarFluid, and VarSolid,
+    // including inactive zero-feed components.
     let edge = seos.triple_area_edge(&z, 0, true).unwrap();
     for (mode, beta_var, fixed) in [
+        (ThreePhaseMode::Triple, 0.0, 1.0),
         (ThreePhaseMode::VarFluid, 0.3, 0.05),
         (ThreePhaseMode::VarFluid, 0.7, 0.05),
         (ThreePhaseMode::VarSolid, 0.05, 0.6),
@@ -926,6 +1079,56 @@ fn solid_saturation_jacobians_and_fixes_verified_by_fd() {
                 let fd = (gp[row] - gm[row]) / (2.0 * eps);
                 assert_close(
                     &format!("3ph jac ({mode:?}) [{row},{col}]"),
+                    jac[row * dim + col],
+                    fd,
+                    1e-5,
+                    1e-6,
+                );
+            }
+        }
+    }
+
+    // Zero-feed component consistency in Triple, VarFluid, and VarSolid modes
+    let seos_zero = SolidEos::with_solid(
+        Cubic::new(CubicKind::PengRobinson, &["CO2", "N2", "C1"]).unwrap(),
+        "CO2",
+    )
+    .unwrap();
+    let z_zero = [0.95, 0.05, 0.0];
+    for (mode, beta_var, fixed) in [
+        (ThreePhaseMode::Triple, 0.0, 1.0),
+        (ThreePhaseMode::VarFluid, 0.3, 0.05),
+        (ThreePhaseMode::VarSolid, 0.05, 0.6),
+    ] {
+        let xvar = vec![
+            edge.k[0].ln(),
+            edge.k[1].ln(),
+            0.25, // nonzero inactive ln K to verify pinned residual g[2] = xvar[2]
+            edge.temperature.ln(),
+            edge.pressure.ln(),
+            beta_var,
+        ];
+        let spec = ThreePhaseSpec::LogP(edge.pressure.ln());
+        let jac = seos_zero
+            .sat_diff_newton_three_ph(&z_zero, &xvar, fixed, spec, mode, 0)
+            .unwrap();
+        let dim = xvar.len();
+        for col in 0..dim {
+            let eps = 1.0e-6;
+            let mut xp = xvar.clone();
+            let mut xm = xvar.clone();
+            xp[col] += eps;
+            xm[col] -= eps;
+            let gp = seos_zero
+                .sat_fun_newton_three_ph(&z_zero, &xp, fixed, spec, mode, 0)
+                .unwrap();
+            let gm = seos_zero
+                .sat_fun_newton_three_ph(&z_zero, &xm, fixed, spec, mode, 0)
+                .unwrap();
+            for row in 0..dim {
+                let fd = (gp[row] - gm[row]) / (2.0 * eps);
+                assert_close(
+                    &format!("3ph jac zero-feed ({mode:?}) [{row},{col}]"),
                     jac[row * dim + col],
                     fd,
                     1e-5,
@@ -981,32 +1184,199 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
     // Warm single-phase vapor (no solid)
     let warm = seos.vls_tp_flash(260.0, 1.0e6, &z).unwrap();
     assert!(!warm.has_solid());
+    assert_eq!(warm.phases.len(), 1);
+    assert_eq!(warm.phases[0].phase, VlsPhase::Vapor);
     assert!(warm.mass_balance_residual < 1e-12);
 
-    // Cold vapor + solid CO2 coexistence
+    // Cold vapor + solid CO2 coexistence (verify phase identities, fugacity, stability, balance)
     let cold = seos.vls_tp_flash(195.0, 5.0e5, &z).unwrap();
     assert!(cold.has_solid());
+    assert_eq!(cold.phases.len(), 2);
+    assert_eq!(cold.phases[0].phase, VlsPhase::Vapor);
+    assert_eq!(cold.phases[1].phase, VlsPhase::Solid);
     assert!(cold.solid_fraction() > 0.1 && cold.solid_fraction() < z[0]);
     assert!(cold.fugacity_residual < 1e-9);
     assert!(cold.mass_balance_residual < 1e-12);
+    assert!(
+        seos.fluid()
+            .stability(195.0, 5.0e5, &cold.phases[0].composition)
+            .unwrap()
+            .stable,
+        "residual vapor in binary V+S must be stable"
+    );
 
-    // Ternary CO2 + C1 + N2 VLS 3-phase flash inside VLS region
+    // Ternary CO2/C1/N2 at 208 K, 3 MPa, z = [0.92, 0.056, 0.024]: must NOT return
+    // the unstable S+Liquid split; must converge to the globally stable V+S assemblage.
     let seos3 = SolidEos::with_solid(
         Cubic::new(CubicKind::PengRobinson, &["CO2", "C1", "N2"]).unwrap(),
         "CO2",
     )
     .unwrap();
-    let z3 = [0.85, 0.10, 0.05];
-    let pt3 = seos3.three_phase_line_temperature(2.0e6, &z3, 0).unwrap();
-    // Slightly below the solid-appearance temperature at 2 MPa -> 3-phase V+L+S
-    let flash3 = seos3
-        .vls_tp_flash(pt3.temperature - 0.5, 2.0e6, &z3)
-        .unwrap();
-    assert!(flash3.has_solid());
-    assert!(flash3.fugacity_residual < 1e-8);
-    assert!(flash3.mass_balance_residual < 1e-12);
+    let z3_vls = [0.92, 0.056, 0.024];
+    let flash_208 = seos3.vls_tp_flash(208.0, 3.0e6, &z3_vls).unwrap();
+    assert_eq!(flash_208.phases.len(), 2);
+    assert_eq!(flash_208.phases[0].phase, VlsPhase::Vapor);
+    assert_eq!(flash_208.phases[1].phase, VlsPhase::Solid);
+    assert!(flash_208.fugacity_residual < 1e-10);
+    assert!(flash_208.mass_balance_residual < 1e-12);
+    assert!(
+        seos3
+            .fluid()
+            .stability(208.0, 3.0e6, &flash_208.phases[0].composition)
+            .unwrap()
+            .stable,
+        "208 K residual vapor must be stable"
+    );
+    assert_ne!(
+        seos3
+            .fluid()
+            .tp_flash(208.0, 3.0e6, &flash_208.phases[0].composition)
+            .unwrap()
+            .phase,
+        FlashPhase::TwoPhase,
+        "208 K residual vapor must not split on reflash"
+    );
 
-    // 2. VLWS phase mapping validation guards
+    // Genuine 3-phase V+L+S flash: PR CO2/C1/N2 at 213 K, 3 MPa, z = [0.92, 0.056, 0.024]
+    let flash_vls = seos3.vls_tp_flash(213.0, 3.0e6, &z3_vls).unwrap();
+    assert_eq!(
+        flash_vls.phases.len(),
+        3,
+        "expected genuine 3-phase V+L+S assemblage, got {:?}",
+        flash_vls.phases
+    );
+    let p_v = flash_vls
+        .phases
+        .iter()
+        .find(|p| p.phase == VlsPhase::Vapor)
+        .expect("vapor phase required");
+    let p_l = flash_vls
+        .phases
+        .iter()
+        .find(|p| p.phase == VlsPhase::Liquid)
+        .expect("liquid phase required");
+    let p_s = flash_vls
+        .phases
+        .iter()
+        .find(|p| p.phase == VlsPhase::Solid)
+        .expect("solid phase required");
+    assert!(p_v.fraction > 0.0 && p_l.fraction > 0.0 && p_s.fraction > 0.0);
+    assert_close(
+        "VLS phase fraction sum",
+        p_v.fraction + p_l.fraction + p_s.fraction,
+        1.0,
+        1e-12,
+        1e-12,
+    );
+    assert!(flash_vls.fugacity_residual < 1e-10);
+    assert!(flash_vls.mass_balance_residual < 1e-12);
+    // Verify fugacity equality across all 3 phases and fluid stability of residual fluid.
+    let fv_3 = seos3
+        .fluid()
+        .tp_fugacity(213.0, 3.0e6, &p_v.composition, Phase::Vapor, false)
+        .unwrap();
+    let fl_3 = seos3
+        .fluid()
+        .tp_fugacity(213.0, 3.0e6, &p_l.composition, Phase::Liquid, false)
+        .unwrap();
+    let fs_3 = seos3.solid_gibbs_fugacity(213.0, 3.0e6, 0).unwrap();
+    for i in 0..3 {
+        assert_close(
+            &format!("3ph VLS V=L fugacity[{i}]"),
+            fv_3.ln_phi[i] + p_v.composition[i].ln(),
+            fl_3.ln_phi[i] + p_l.composition[i].ln(),
+            1e-9,
+            1e-9,
+        );
+    }
+    assert_close(
+        "3ph VLS L=S fugacity",
+        fl_3.ln_phi[0] + p_l.composition[0].ln(),
+        fs_3.ln_fugacity,
+        1e-9,
+        1e-9,
+    );
+    let fluid_tot = p_v.fraction + p_l.fraction;
+    let z_fluid: Vec<f64> = (0..3)
+        .map(|i| {
+            (p_v.fraction * p_v.composition[i] + p_l.fraction * p_l.composition[i]) / fluid_tot
+        })
+        .collect();
+    let reflash = seos3.fluid().tp_flash(213.0, 3.0e6, &z_fluid).unwrap();
+    assert_eq!(reflash.phase, FlashPhase::TwoPhase);
+    assert_close(
+        "3ph VLS residual fluid vapor fraction",
+        reflash.vapor_fraction,
+        p_v.fraction / fluid_tot,
+        1e-6,
+        1e-7,
+    );
+
+    // 2. CPA homogeneous phase resolution (no cubic fallback) and explicit Unsupported on mixtures
+    let cpa_h2o = SolidEos::new(Cpa::new(&["H2O"]).unwrap());
+    let cpa_vap = cpa_h2o.vls_tp_flash(373.15, 50.0e3, &[1.0]).unwrap();
+    assert_eq!(cpa_vap.phases.len(), 1);
+    assert_eq!(cpa_vap.phases[0].phase, VlsPhase::Vapor);
+    let v_mp = cpa_h2o
+        .mp_specific_volume(373.15, 50.0e3, &cpa_vap.phases)
+        .unwrap();
+    let v_ref = cpa_h2o
+        .fluid()
+        .volume_tp(373.15, 50.0e3, &[1.0], Phase::MinimumGibbs)
+        .unwrap();
+    assert_close(
+        "CPA H2O 373.15 K / 50 kPa vapor volume",
+        v_mp,
+        v_ref,
+        1e-12,
+        1e-12,
+    );
+    assert!(
+        v_mp > 0.06 && v_mp < 0.063,
+        "expected CPA vapor volume ~0.061153 m^3/mol, got {v_mp}"
+    );
+    // Direct VlsPhase::Single must also use minimum-Gibbs CPA root (not forced liquid).
+    let v_single = cpa_h2o
+        .vls_specific_volume(373.15, 50.0e3, &[1.0], VlsPhase::Single, false)
+        .unwrap()
+        .value;
+    assert_close("CPA VlsPhase::Single volume", v_single, v_ref, 1e-12, 1e-12);
+
+    let cpa_h2o_solid = SolidEos::with_solid(Cpa::new(&["H2O"]).unwrap(), "H2O").unwrap();
+    let cpa_ice = cpa_h2o_solid.vls_tp_flash(255.0, 1.0e5, &[1.0]).unwrap();
+    assert_eq!(cpa_ice.phases.len(), 1);
+    assert_eq!(cpa_ice.phases[0].phase, VlsPhase::Solid);
+
+    let cpa_mix = SolidEos::with_solid(Cpa::new(&["CO2", "H2O"]).unwrap(), "H2O").unwrap();
+    assert!(matches!(
+        cpa_mix.vls_tp_flash(260.0, 1.0e6, &[0.5, 0.5]),
+        Err(Error::Unsupported(_))
+    ));
+
+    // 3. Multi-solid registration evaluates every accepted solid while preserving per-solid APIs
+    let mut multi_solid =
+        SolidEos::new(Cubic::new(CubicKind::SoaveRedlichKwong, &["CO2", "H2O"]).unwrap());
+    assert_eq!(multi_solid.solid_init("CO2").unwrap(), 0);
+    assert_eq!(multi_solid.solid_init("H2O").unwrap(), 1);
+    assert_eq!(multi_solid.solid_components(), &[0, 1]);
+    // Per-solid property APIs work for both registered solids.
+    assert!(multi_solid.solid_thermo(200.0, 1.0e5, &[1.0, 0.0]).is_ok());
+    assert!(multi_solid.solid_thermo(255.0, 1.0e5, &[0.0, 1.0]).is_ok());
+    // Pure-water feed at 255 K, 100 kPa resolves to solid ice (NOT false liquid).
+    let water_solid = multi_solid.vls_tp_flash(255.0, 1.0e5, &[0.0, 1.0]).unwrap();
+    assert_eq!(water_solid.phases.len(), 1);
+    assert_eq!(water_solid.phases[0].phase, VlsPhase::Solid);
+    // Pure-CO2 feed at 190 K, 100 kPa resolves to dry ice.
+    let co2_solid = multi_solid.vls_tp_flash(190.0, 1.0e5, &[1.0, 0.0]).unwrap();
+    assert_eq!(co2_solid.phases.len(), 1);
+    assert_eq!(co2_solid.phases[0].phase, VlsPhase::Solid);
+    // Simultaneous dry-ice + water-ice precipitation fails closed as Unsupported.
+    assert!(matches!(
+        multi_solid.vls_tp_flash(180.0, 1.0e5, &[0.5, 0.5]),
+        Err(Error::Unsupported(_))
+    ));
+
+    // 4. VLWS phase mapping validation guards (including globally balancing invalid phases)
     assert!(inverse_phase_mapping_vlws(&[0.5, 0.5], None, None, None, None).is_err());
     assert!(
         inverse_phase_mapping_vlws(
@@ -1018,6 +1388,62 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
             None,
             None,
             None
+        )
+        .is_err()
+    );
+    // Negative component fractions whose errors cancel globally must be rejected.
+    assert!(
+        inverse_phase_mapping_vlws(
+            &[0.5, 0.5],
+            Some(VlwsPhaseInput {
+                fraction: 0.5,
+                composition: &[1.1, -0.1]
+            }),
+            Some(VlwsPhaseInput {
+                fraction: 0.5,
+                composition: &[-0.1, 1.1]
+            }),
+            None,
+            None
+        )
+        .is_err(),
+        "negative phase compositions balancing globally must be rejected"
+    );
+    // Unnormalized non-negative compositions balancing globally must be rejected.
+    assert!(
+        inverse_phase_mapping_vlws(
+            &[0.5, 0.5],
+            Some(VlwsPhaseInput {
+                fraction: 0.5,
+                composition: &[0.8, 0.4]
+            }),
+            Some(VlwsPhaseInput {
+                fraction: 0.5,
+                composition: &[0.2, 0.6]
+            }),
+            None,
+            None
+        )
+        .is_err(),
+        "unnormalized phase compositions balancing globally must be rejected"
+    );
+    assert!(
+        VlsState::new(
+            250.0,
+            1.0e5,
+            vec![0.5, 0.5],
+            vec![
+                PhaseComposition {
+                    phase: VlsPhase::Vapor,
+                    fraction: 0.5,
+                    composition: vec![1.1, -0.1],
+                },
+                PhaseComposition {
+                    phase: VlsPhase::Liquid,
+                    fraction: 0.5,
+                    composition: vec![-0.1, 1.1],
+                },
+            ],
         )
         .is_err()
     );
@@ -1151,6 +1577,37 @@ fn hydrate_physical_tpx_matches_tvn_and_jacobians_match_fd() {
                 );
             }
         }
+    }
+
+    // 2b. Zero guest loading mole derivative: SRK C1/CO2/H2O, DEFAULT, ice coupling,
+    // 270 K, 1e-3 m^3, n = [0.99, 0.0, 0.01] verified against one-sided positive FD.
+    {
+        let hyd_zero = HydrateModel::new(
+            Cubic::new(CubicKind::SoaveRedlichKwong, &["C1", "CO2", "H2O"]).unwrap(),
+            "DEFAULT",
+            true,
+        )
+        .unwrap();
+        let t0 = 270.0;
+        let v0 = 1.0e-3;
+        let n0 = [0.99, 0.0, 0.01];
+        let base = hyd_zero.fugacity_water_in_hydrate_tvn(t0, v0, &n0).unwrap();
+        let eps = 1.0e-7;
+        let np = [0.99, eps, 0.01];
+        let perturbed = hyd_zero.fugacity_water_in_hydrate_tvn(t0, v0, &np).unwrap();
+        let fd_co2 = (perturbed.fugacity - base.fugacity) / eps;
+        assert!(
+            base.df_dn[1] < -100.0 && base.df_dn[1] > -120.0,
+            "expected negative CO2 hydrate stabilization derivative ~-108.47, got {}",
+            base.df_dn[1]
+        );
+        assert_close(
+            "hydrate zero-CO2 df_dn[1] vs one-sided FD",
+            base.df_dn[1],
+            fd_co2,
+            1e-4,
+            1e-3,
+        );
     }
 
     // 3. Exact Poynting dT derivative matches centered FD

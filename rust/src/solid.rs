@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::solid_data::{
     SolidCorrelation, lookup_melting_correlation, lookup_sublimation_correlation,
 };
+use crate::solideos::FluidSolidModel;
 
 /// A melting or sublimation line sampled on a temperature grid.
 #[derive(Debug, Clone)]
@@ -81,6 +82,58 @@ pub fn sublimation_line(component: &str, min_temperature: f64, points: usize) ->
         temperature,
         pressure,
     })
+}
+
+/// Melting line of component `comp_index` scaled so that its triple-point
+/// pressure matches the vapor-liquid saturation pressure of `model`
+/// (`solid_saturation::melting_pressure_correlation` with `scale_to_eos = .true.`).
+pub fn melting_line_scaled_to_eos<M: FluidSolidModel>(
+    model: &M,
+    comp_index: usize,
+    max_temperature: f64,
+    points: usize,
+) -> Result<SolidLine> {
+    if comp_index >= model.num_components() {
+        return Err(Error::InvalidInput("component index out of bounds"));
+    }
+    let name = model.component_name(comp_index);
+    let record = lookup_melting_correlation(name).ok_or_else(|| {
+        Error::UnknownComponent(format!("no melting line correlation for {name}"))
+    })?;
+    let p_triple_eos = model.pure_saturation_pressure(comp_index, record.triple_temperature)?;
+    let p_triple_corr = melting_pressure(record, record.triple_temperature)?;
+    let scale = p_triple_eos / p_triple_corr;
+    let mut line = melting_line(name, max_temperature, points)?;
+    for p in &mut line.pressure {
+        *p *= scale;
+    }
+    Ok(line)
+}
+
+/// Sublimation line of component `comp_index` scaled so that its triple-point
+/// pressure matches the vapor-liquid saturation pressure of `model`
+/// (`solid_saturation::sublimation_pressure_correlation` with `scale_to_eos = .true.`).
+pub fn sublimation_line_scaled_to_eos<M: FluidSolidModel>(
+    model: &M,
+    comp_index: usize,
+    min_temperature: f64,
+    points: usize,
+) -> Result<SolidLine> {
+    if comp_index >= model.num_components() {
+        return Err(Error::InvalidInput("component index out of bounds"));
+    }
+    let name = model.component_name(comp_index);
+    let record = lookup_sublimation_correlation(name).ok_or_else(|| {
+        Error::UnknownComponent(format!("no sublimation line correlation for {name}"))
+    })?;
+    let p_triple_eos = model.pure_saturation_pressure(comp_index, record.triple_temperature)?;
+    let p_triple_corr = sublimation_pressure(record, record.triple_temperature)?;
+    let scale = p_triple_eos / p_triple_corr;
+    let mut line = sublimation_line(name, min_temperature, points)?;
+    for p in &mut line.pressure {
+        *p *= scale;
+    }
+    Ok(line)
 }
 
 /// Melting pressure of a component at a temperature in Pa.

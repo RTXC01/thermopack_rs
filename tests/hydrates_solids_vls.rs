@@ -1,0 +1,1290 @@
+//! Live exact-source parity and independent thermodynamic verification for:
+//! - `solideos` (`solideos.f90` + `h2o_gibbs` / `co2_gibbs` fluid-reference coupling)
+//! - `vls` (`vls.f90` single-phase/multiphase properties, VLWS mapping, VLS TP flash)
+//! - `solid_saturation` (`solid_saturation.f90` multicomponent, 3-phase VLS, triple
+//!   lines, critical end points, envelopes, and EOS-scaled melting/sublimation lines)
+//! - `hydrate` (`hydrate.f90` Kihara, Langmuir, Poynting, ice Ih, van der Waals-Platteeuw)
+//! - `hydrate_curves` (`hydrate_curves.f90` 1-/2-/3-phase fluid hydrate curves)
+//!
+//! Copyright thermotools and Contributors. Apache-2.0.
+
+#![allow(clippy::excessive_precision)]
+
+use std::collections::HashSet;
+
+use thermopack_rs::hydrate::{
+    HydrateModel, KiharaCellParam, calc_zero_kihara_integrand, kihara_integrand_diff,
+    kihara_w_over_kt, lookup_kihara_params,
+};
+use thermopack_rs::hydrate_curves::{
+    SinglePhaseHydrateSpec, ThreePhaseHydrateSpec, TwoPhaseHydrateSpec,
+};
+use thermopack_rs::solid::{melting_line_scaled_to_eos, sublimation_line_scaled_to_eos};
+use thermopack_rs::solid_saturation::{
+    SolidSaturationSpecification, ThreePhaseMode, ThreePhaseSpec,
+};
+use thermopack_rs::solideos::{FluidSolidModel, SolidEos, solid_water_with_fluid_reference};
+use thermopack_rs::vls::{VlsPhase, VlsState, VlwsPhaseInput, inverse_phase_mapping_vlws};
+use thermopack_rs::{Cpa, CpaCubicKind, CpaOptions, Cubic, CubicKind, Phase};
+
+fn assert_close(label: &str, actual: f64, expected: f64, rtol: f64, atol: f64) {
+    assert!(
+        actual.is_finite() && expected.is_finite(),
+        "{label}: non-finite actual={actual} expected={expected}"
+    );
+    let diff = (actual - expected).abs();
+    let tol = atol + rtol * expected.abs();
+    assert!(
+        diff <= tol,
+        "{label}: actual={actual:.16e} expected={expected:.16e} diff={diff:.3e} tol={tol:.3e}"
+    );
+}
+
+fn parse_phase_flag(flag: i32) -> VlsPhase {
+    match flag {
+        1 => VlsPhase::Liquid,
+        2 => VlsPhase::Vapor,
+        3 => VlsPhase::MinimumGibbs,
+        4 => VlsPhase::Single,
+        5 => VlsPhase::Solid,
+        _ => panic!("unknown phase flag {flag}"),
+    }
+}
+
+fn parse_vec(s: &str) -> Vec<f64> {
+    s.split(',')
+        .map(|tok| tok.trim().parse::<f64>().unwrap())
+        .collect()
+}
+
+fn build_cubic(comps: &str, eos: &str) -> Cubic {
+    let names: Vec<&str> = comps.split(',').collect();
+    let kind = match eos {
+        "SRK" => CubicKind::SoaveRedlichKwong,
+        "PR" => CubicKind::PengRobinson,
+        other => panic!("unsupported cubic kind {other}"),
+    };
+    Cubic::new(kind, &names).unwrap()
+}
+
+fn build_cpa(comps: &str, eos: &str) -> Cpa {
+    let names: Vec<&str> = comps.split(',').collect();
+    let cubic_kind = match eos {
+        "CPA-SRK" => CpaCubicKind::Srk,
+        "CPA-PR" => CpaCubicKind::Pr,
+        other => panic!("unsupported CPA kind {other}"),
+    };
+    Cpa::with_cpa_options(
+        &names,
+        CpaOptions {
+            cubic_kind,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn run_solid_coupled_case<M: FluidSolidModel>(
+    cid: &str,
+    fluid: M,
+    solid_comp: &str,
+    t: f64,
+    p: f64,
+    z: &[f64],
+    exp: &[f64],
+) {
+    let mut seos = SolidEos::new(fluid);
+    let sidx = seos.solid_init(solid_comp).unwrap();
+    let (t_tr, p_tr) = seos.triple_point(sidx).unwrap();
+    let sf = seos.solid_thermo(t, p, z).unwrap();
+    let h = seos.solid_enthalpy_baseline(t, p, z).unwrap();
+    let s = seos.solid_entropy(t, p, z).unwrap();
+    let v = seos.solid_specific_volume(t, p, z).unwrap();
+
+    // CO2 initDryIce updates ttr/ptr; H2O initIce leaves compdb ttr/ptr unchanged in Fortran.
+    if solid_comp == "CO2" {
+        assert_close(&format!("{cid}:t_tr"), t_tr, exp[0], 1e-8, 1e-8);
+        assert_close(&format!("{cid}:p_tr"), p_tr, exp[1], 1e-6, 1e-2);
+    }
+    assert_close(
+        &format!("{cid}:lnfugs"),
+        sf.ln_fugacity,
+        exp[2],
+        1e-9,
+        1e-10,
+    );
+    assert_close(
+        &format!("{cid}:lnfugst"),
+        sf.dln_fugacity_dt,
+        exp[3],
+        1e-9,
+        1e-10,
+    );
+    assert_close(
+        &format!("{cid}:lnfugsp"),
+        sf.dln_fugacity_dp,
+        exp[4],
+        1e-9,
+        1e-12,
+    );
+    assert_close(&format!("{cid}:h"), h.value, exp[5], 1e-8, 1e-5);
+    assert_close(&format!("{cid}:dhdt"), h.dt, exp[6], 1e-9, 1e-10);
+    assert_close(&format!("{cid}:dhdp"), h.dp, exp[7], 1e-9, 1e-12);
+    assert_close(&format!("{cid}:s"), s.value, exp[8], 1e-8, 1e-7);
+    assert_close(&format!("{cid}:dsdt"), s.dt, exp[9], 1e-9, 1e-10);
+    assert_close(&format!("{cid}:dsdp"), s.dp, exp[10], 1e-9, 1e-12);
+    assert_close(&format!("{cid}:v"), v.value, exp[11], 1e-10, 1e-13);
+    assert_close(&format!("{cid}:dvdt"), v.dt, exp[12], 1e-10, 1e-14);
+    assert_close(&format!("{cid}:dvdp"), v.dp, exp[13], 1e-10, 1e-18);
+}
+
+#[test]
+fn exact_source_hydrates_solids_vls() {
+    let text = match std::env::var("HYDRATES_SOLIDS_VLS_FIXTURE") {
+        Ok(path) => std::fs::read_to_string(path).unwrap(),
+        Err(_) => include_str!("fixtures/hydrates_solids_vls.csv").to_string(),
+    };
+    let mut seen = HashSet::new();
+    let mut checked = 0usize;
+
+    for row in text.lines().skip(1) {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = row.split(';').collect();
+        assert_eq!(cols.len(), 4, "malformed row: {row}");
+        let cid = cols[0];
+        let cat = cols[1];
+        let tag = cols[2];
+        assert_eq!(cat, tag, "{cid}: tag mismatch");
+        assert!(seen.insert(cid.to_string()), "duplicate case_id {cid}");
+        let exp: Vec<f64> = cols[3]
+            .split(',')
+            .map(|v| v.trim().parse::<f64>().unwrap())
+            .collect();
+        let parts: Vec<&str> = cid.split('|').collect();
+
+        match cat {
+            "SOLID_COUPLED" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[5]);
+                let t: f64 = parts[6].parse().unwrap();
+                let p: f64 = parts[7].parse().unwrap();
+                let z = parse_vec(parts[8]);
+                if eos.starts_with("CPA-") {
+                    run_solid_coupled_case(cid, build_cpa(comps, eos), solid_comp, t, p, &z, &exp);
+                } else {
+                    run_solid_coupled_case(
+                        cid,
+                        build_cubic(comps, eos),
+                        solid_comp,
+                        t,
+                        p,
+                        &z,
+                        &exp,
+                    );
+                }
+            }
+            "SOLID_FORMING" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[5]);
+                let pflag: i32 = parts[6].parse().unwrap();
+                let t: f64 = parts[7].parse().unwrap();
+                let p: f64 = parts[8].parse().unwrap();
+                let z = parse_vec(parts[9]);
+                let seos = SolidEos::with_solid(build_cubic(comps, eos), solid_comp).unwrap();
+                let (is_form, beta_sol) = seos
+                    .is_forming_solid(
+                        t,
+                        p,
+                        &z,
+                        &[1.0],
+                        std::slice::from_ref(&z),
+                        &[parse_phase_flag(pflag)],
+                    )
+                    .unwrap();
+                assert_eq!(is_form, exp[0] > 0.5, "{cid}: isFormingSolid mismatch");
+                assert_close(&format!("{cid}:beta_sol"), beta_sol, exp[1], 1e-8, 1e-9);
+            }
+            "VLS_SINGLE" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[5]);
+                let pflag: i32 = parts[6].parse().unwrap();
+                let t: f64 = parts[7].parse().unwrap();
+                let p: f64 = parts[8].parse().unwrap();
+                let z = parse_vec(parts[9]);
+                let nc = z.len();
+                let phase = parse_phase_flag(pflag);
+                let seos = SolidEos::with_solid(build_cubic(comps, eos), solid_comp).unwrap();
+                let th = seos.vls_thermo(t, p, &z, phase, true).unwrap();
+                let vol = seos.vls_specific_volume(t, p, &z, phase, true).unwrap();
+                let h = seos.vls_enthalpy_baseline(t, p, &z, phase, true).unwrap();
+                let s = seos.vls_entropy(t, p, &z, phase, true).unwrap();
+
+                let mut off = 0;
+                for i in 0..nc {
+                    assert_close(
+                        &format!("{cid}:lnfug[{i}]"),
+                        th.ln_fug[i],
+                        exp[off + i],
+                        1e-8,
+                        1e-9,
+                    );
+                }
+                off += nc;
+                for i in 0..nc {
+                    assert_close(
+                        &format!("{cid}:lnfugt[{i}]"),
+                        th.dln_fug_dt.as_ref().unwrap()[i],
+                        exp[off + i],
+                        1e-8,
+                        1e-9,
+                    );
+                }
+                off += nc;
+                for i in 0..nc {
+                    assert_close(
+                        &format!("{cid}:lnfugp[{i}]"),
+                        th.dln_fug_dp.as_ref().unwrap()[i],
+                        exp[off + i],
+                        1e-8,
+                        1e-11,
+                    );
+                }
+                off += nc;
+                assert_close(&format!("{cid}:v"), vol.value, exp[off], 1e-9, 1e-12);
+                assert_close(
+                    &format!("{cid}:dvdt"),
+                    vol.dt.unwrap(),
+                    exp[off + 1],
+                    1e-8,
+                    1e-12,
+                );
+                assert_close(
+                    &format!("{cid}:dvdp"),
+                    vol.dp.unwrap(),
+                    exp[off + 2],
+                    1e-8,
+                    1e-16,
+                );
+                assert_close(&format!("{cid}:h"), h.value, exp[off + 3], 1e-8, 1e-5);
+                assert_close(
+                    &format!("{cid}:dhdt"),
+                    h.dt.unwrap(),
+                    exp[off + 4],
+                    1e-8,
+                    1e-8,
+                );
+                assert_close(
+                    &format!("{cid}:dhdp"),
+                    h.dp.unwrap(),
+                    exp[off + 5],
+                    1e-8,
+                    1e-11,
+                );
+                assert_close(&format!("{cid}:s"), s.value, exp[off + 6], 1e-8, 1e-7);
+                assert_close(
+                    &format!("{cid}:dsdt"),
+                    s.dt.unwrap(),
+                    exp[off + 7],
+                    1e-8,
+                    1e-9,
+                );
+                assert_close(
+                    &format!("{cid}:dsdp"),
+                    s.dp.unwrap(),
+                    exp[off + 8],
+                    1e-8,
+                    1e-11,
+                );
+                off += 9;
+                for i in 0..nc {
+                    assert_close(
+                        &format!("{cid}:dvdx[{i}]"),
+                        vol.dn.as_ref().unwrap()[i],
+                        exp[off + i],
+                        1e-8,
+                        1e-11,
+                    );
+                }
+                off += nc;
+                for i in 0..nc {
+                    assert_close(
+                        &format!("{cid}:dhdx[{i}]"),
+                        h.dn.as_ref().unwrap()[i],
+                        exp[off + i],
+                        1e-8,
+                        1e-4,
+                    );
+                }
+                off += nc;
+                for i in 0..nc {
+                    assert_close(
+                        &format!("{cid}:dsdx[{i}]"),
+                        s.dn.as_ref().unwrap()[i],
+                        exp[off + i],
+                        1e-8,
+                        1e-6,
+                    );
+                }
+            }
+            "VLS_VLWS" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[5]);
+                let t: f64 = parts[6].parse().unwrap();
+                let p: f64 = parts[7].parse().unwrap();
+                let betas = parse_vec(parts[8]);
+                let (y, x, w, zs) = if comps == "CO2,N2" {
+                    ([0.8, 0.2], [0.97, 0.03], [0.0, 0.0], [1.0, 0.0])
+                } else {
+                    ([0.99, 0.01], [0.0, 0.0], [0.02, 0.98], [0.0, 1.0])
+                };
+                let z = [
+                    betas[0] * y[0] + betas[1] * x[0] + betas[2] * w[0] + betas[3] * zs[0],
+                    betas[0] * y[1] + betas[1] * x[1] + betas[2] * w[1] + betas[3] * zs[1],
+                ];
+                let gas = (betas[0] > 0.0).then_some(VlwsPhaseInput {
+                    fraction: betas[0],
+                    composition: &y,
+                });
+                let liq = (betas[1] > 0.0).then_some(VlwsPhaseInput {
+                    fraction: betas[1],
+                    composition: &x,
+                });
+                let wat = (betas[2] > 0.0).then_some(VlwsPhaseInput {
+                    fraction: betas[2],
+                    composition: &w,
+                });
+                let sol = (betas[3] > 0.0).then_some(VlwsPhaseInput {
+                    fraction: betas[3],
+                    composition: &zs,
+                });
+                let seos = SolidEos::with_solid(build_cubic(comps, eos), solid_comp).unwrap();
+                let v = seos
+                    .specific_volume_vlws(t, p, &z, gas, liq, wat, sol)
+                    .unwrap();
+                let h = seos
+                    .specific_enthalpy_vlws(t, p, &z, gas, liq, wat, sol)
+                    .unwrap();
+                let s = seos
+                    .specific_entropy_vlws(t, p, &z, gas, liq, wat, sol)
+                    .unwrap();
+                assert_close(&format!("{cid}:v"), v, exp[0], 1e-9, 1e-12);
+                assert_close(&format!("{cid}:h"), h, exp[1], 1e-8, 1e-5);
+                assert_close(&format!("{cid}:s"), s, exp[2], 1e-8, 1e-7);
+            }
+            "SOLID_SINGLE_EQ" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[3]);
+                let pflag: i32 = parts[4].parse().unwrap();
+                let t_guess: f64 = parts[5].parse().unwrap();
+                let p_spec: f64 = parts[6].parse().unwrap();
+                let phase = if pflag == 2 {
+                    Phase::Vapor
+                } else {
+                    Phase::Liquid
+                };
+                let seos = SolidEos::with_solid(build_cubic(comps, eos), solid_comp).unwrap();
+                let res = seos
+                    .solid_fluid_eq_single_comp(
+                        &[1.0],
+                        t_guess,
+                        p_spec,
+                        SolidSaturationSpecification::FixedPressure(p_spec),
+                        phase,
+                    )
+                    .unwrap();
+                assert_close(&format!("{cid}:T"), res.temperature, exp[0], 1e-8, 1e-8);
+                assert_close(&format!("{cid}:P"), res.pressure, exp[1], 1e-12, 1e-6);
+                assert_close(&format!("{cid}:dTdP"), res.dt_dp, exp[2], 1e-7, 1e-12);
+            }
+            "SOLID_POINT_ENV" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[3]);
+                let pflag: i32 = parts[4].parse().unwrap();
+                let t: f64 = parts[5].parse().unwrap();
+                let p: f64 = parts[6].parse().unwrap();
+                let beta_sol: f64 = parts[7].parse().unwrap();
+                let s_flag: i32 = parts[8].parse().unwrap();
+                let dln_s: f64 = parts[9].parse().unwrap();
+                let z = parse_vec(parts[10]);
+                let phase = if pflag == 2 {
+                    Phase::Vapor
+                } else {
+                    Phase::Liquid
+                };
+                let seos = SolidEos::with_solid(build_cubic(comps, eos), solid_comp).unwrap();
+                let sidx = seos.solid_components()[0];
+                let spec = if s_flag == 1 {
+                    SolidSaturationSpecification::FixedTemperature(t)
+                } else {
+                    SolidSaturationSpecification::FixedPressure(p)
+                };
+                let sol = seos
+                    .solid_point_on_envelope(&z, t, p, phase, beta_sol, sidx, spec)
+                    .unwrap();
+                let ext = seos
+                    .newton_extrapolate_solid(
+                        &z,
+                        sol.temperature,
+                        sol.pressure,
+                        beta_sol,
+                        phase,
+                        sidx,
+                        s_flag == 2,
+                        dln_s,
+                    )
+                    .unwrap();
+                assert_close(&format!("{cid}:T"), sol.temperature, exp[0], 1e-7, 1e-7);
+                assert_close(&format!("{cid}:P"), sol.pressure, exp[1], 1e-6, 1e-2);
+                assert_close(&format!("{cid}:dx0"), ext.dx_ds[0], exp[2], 1e-6, 1e-8);
+                assert_close(&format!("{cid}:dx1"), ext.dx_ds[1], exp[3], 1e-6, 1e-8);
+                assert_close(&format!("{cid}:T_ext"), ext.temperature, exp[4], 1e-6, 1e-6);
+                assert_close(&format!("{cid}:P_ext"), ext.pressure, exp[5], 1e-6, 1e-2);
+            }
+            "SOLID_THREE_PH" => {
+                let (comps, eos, solid_comp) = (parts[1], parts[2], parts[3]);
+                let p_spec: f64 = parts[4].parse().unwrap();
+                let z = parse_vec(parts[5]);
+                let nc = z.len();
+                let seos = SolidEos::with_solid(build_cubic(comps, eos), solid_comp).unwrap();
+                let sidx = seos.solid_components()[0];
+                let edge_lo = seos.triple_area_edge(&z, sidx, true).unwrap();
+                let edge_hi = seos.triple_area_edge(&z, sidx, false).unwrap();
+                let pt = seos.three_phase_line_temperature(p_spec, &z, sidx).unwrap();
+                let diff = seos
+                    .triple_line_diff(&z, &pt.k, pt.temperature, p_spec, pt.beta, sidx)
+                    .unwrap();
+                assert_close(
+                    &format!("{cid}:T_lo"),
+                    edge_lo.temperature,
+                    exp[0],
+                    1e-7,
+                    1e-6,
+                );
+                assert_close(&format!("{cid}:P_lo"), edge_lo.pressure, exp[1], 1e-6, 1.0);
+                assert_close(
+                    &format!("{cid}:T_hi"),
+                    edge_hi.temperature,
+                    exp[2],
+                    1e-7,
+                    1e-6,
+                );
+                assert_close(&format!("{cid}:P_hi"), edge_hi.pressure, exp[3], 1e-6, 1.0);
+                assert_close(&format!("{cid}:T_line"), pt.temperature, exp[4], 1e-7, 1e-6);
+                assert_close(&format!("{cid}:beta"), pt.beta, exp[5], 1e-6, 1e-7);
+                assert_close(
+                    &format!("{cid}:db_dlnp"),
+                    diff.dbeta_dlnp,
+                    exp[6],
+                    1e-5,
+                    1e-7,
+                );
+                assert_close(
+                    &format!("{cid}:dlnt_dlnp"),
+                    diff.dlnt_dlnp,
+                    exp[7],
+                    1e-5,
+                    1e-7,
+                );
+                assert_close(&format!("{cid}:db_dbs"), diff.db_dbs, exp[8], 1e-5, 1e-7);
+                for i in 0..nc {
+                    assert_close(&format!("{cid}:X[{i}]"), pt.x[i], exp[9 + i], 1e-6, 1e-7);
+                    assert_close(
+                        &format!("{cid}:Y[{i}]"),
+                        pt.y[i],
+                        exp[9 + nc + i],
+                        1e-6,
+                        1e-7,
+                    );
+                }
+            }
+            "SOLID_CORR_SCALED" => {
+                let (kind, comps, eos) = (parts[1], parts[2], parts[3]);
+                let comp_idx = parts[4].parse::<usize>().unwrap() - 1;
+                let t_lim: f64 = parts[5].parse().unwrap();
+                let n_pts: usize = parts[6].parse().unwrap();
+                let model = build_cubic(comps, eos);
+                let line = if kind == "melting" {
+                    melting_line_scaled_to_eos(&model, comp_idx, t_lim, n_pts).unwrap()
+                } else {
+                    sublimation_line_scaled_to_eos(&model, comp_idx, t_lim, n_pts).unwrap()
+                };
+                for i in 0..n_pts {
+                    assert_close(
+                        &format!("{cid}:T[{i}]"),
+                        line.temperature[i],
+                        exp[2 * i],
+                        1e-12,
+                        1e-12,
+                    );
+                    assert_close(
+                        &format!("{cid}:P[{i}]"),
+                        line.pressure[i],
+                        exp[2 * i + 1],
+                        1e-8,
+                        1e-4,
+                    );
+                }
+            }
+            "HYDRATE_KERNEL" => {
+                let (comps, eos, param_ref) = (parts[1], parts[2], parts[3]);
+                let t: f64 = parts[4].parse().unwrap();
+                let r_eval: f64 = parts[5].parse().unwrap();
+                let hyd = HydrateModel::new(build_cubic(comps, eos), param_ref, true).unwrap();
+                let kp = match cid {
+                    c if c.contains("|DEFAULT|273.16|") => KiharaCellParam {
+                        z_cav: 20.0,
+                        r_cav: 3.95,
+                        alpha: 0.7530,
+                        sigma: 2.9040,
+                        eps_over_k: 171.97,
+                        temperature: 273.16,
+                    },
+                    c if c.contains("|SLOAN|") => KiharaCellParam {
+                        z_cav: 24.0,
+                        r_cav: 4.33,
+                        alpha: 0.6805,
+                        sigma: 2.97638,
+                        eps_over_k: 175.405,
+                        temperature: 265.0,
+                    },
+                    c if c.contains("|JAGER|") => KiharaCellParam {
+                        z_cav: 20.0,
+                        r_cav: 3.95,
+                        alpha: 0.6805,
+                        sigma: 2.9463252,
+                        eps_over_k: 175.405,
+                        temperature: 280.0,
+                    },
+                    c if c.contains("|AVALONITIS|") => KiharaCellParam {
+                        z_cav: 24.0,
+                        r_cav: 4.33,
+                        alpha: 0.295,
+                        sigma: 3.067,
+                        eps_over_k: 199.5,
+                        temperature: 275.0,
+                    },
+                    _ => KiharaCellParam {
+                        z_cav: 20.0,
+                        r_cav: 3.95,
+                        alpha: 0.2950,
+                        sigma: 3.2512,
+                        eps_over_k: 153.69,
+                        temperature: 270.0,
+                    },
+                };
+                let (w_kt, w_kt_r) = kihara_w_over_kt(r_eval, &kp);
+                let (kfun, kfun_t, kfun_r) = kihara_integrand_diff(r_eval, &kp);
+                let (r0, r0_t) = calc_zero_kihara_integrand(&kp).unwrap();
+                let (c_lang, ct_lang) = hyd.langmuir_constants_kihara(t).unwrap();
+                assert_close(
+                    &format!("{cid}:Ptriple"),
+                    hyd.p_triple(),
+                    exp[0],
+                    1e-8,
+                    1e-4,
+                );
+                assert_close(&format!("{cid}:w_kt"), w_kt, exp[1], 1e-12, 1e-12);
+                assert_close(&format!("{cid}:w_kt_r"), w_kt_r, exp[2], 1e-12, 1e-12);
+                assert_close(&format!("{cid}:kfun"), kfun, exp[3], 1e-12, 1e-15);
+                assert_close(&format!("{cid}:kfun_t"), kfun_t, exp[4], 1e-12, 1e-15);
+                assert_close(&format!("{cid}:kfun_r"), kfun_r, exp[5], 1e-12, 1e-15);
+                assert_close(&format!("{cid}:r0"), r0, exp[6], 1e-10, 1e-11);
+                assert_close(&format!("{cid}:r0_t"), r0_t, exp[7], 1e-9, 1e-11);
+                for (i, (ci, cti)) in c_lang.iter().zip(&ct_lang).enumerate() {
+                    let base = 8 + 4 * i;
+                    assert_close(&format!("{cid}:C[{i},0]"), ci[0], exp[base], 1e-10, 1e-18);
+                    assert_close(
+                        &format!("{cid}:C[{i},1]"),
+                        ci[1],
+                        exp[base + 1],
+                        1e-10,
+                        1e-18,
+                    );
+                    assert_close(
+                        &format!("{cid}:CT[{i},0]"),
+                        cti[0],
+                        exp[base + 2],
+                        1e-10,
+                        1e-18,
+                    );
+                    assert_close(
+                        &format!("{cid}:CT[{i},1]"),
+                        cti[1],
+                        exp[base + 3],
+                        1e-10,
+                        1e-18,
+                    );
+                }
+            }
+            "HYDRATE_POYNTING" => {
+                let (comps, eos) = (parts[1], parts[2]);
+                let t: f64 = parts[3].parse().unwrap();
+                let p: f64 = parts[4].parse().unwrap();
+                let hyd = HydrateModel::new(build_cubic(comps, eos), "DEFAULT", false).unwrap();
+                let res = hyd.poynting_water_ice(t, p).unwrap();
+                assert_close(&format!("{cid}:fug_w"), res.fugacity, exp[0], 1e-9, 1e-10);
+                assert_close(
+                    &format!("{cid}:base_dt"),
+                    res.baseline_df_dt,
+                    exp[1],
+                    1e-9,
+                    1e-10,
+                );
+                assert_close(&format!("{cid}:df_dp"), res.df_dp, exp[2], 1e-9, 1e-12);
+            }
+            "HYDRATE_TVN" => {
+                let (comps, eos, param_ref) = (parts[1], parts[2], parts[3]);
+                let pflag: i32 = parts[4].parse().unwrap();
+                let t: f64 = parts[5].parse().unwrap();
+                let v: f64 = parts[6].parse().unwrap();
+                let p: f64 = parts[7].parse().unwrap();
+                let use_ice = parts[8] == "ice";
+                let z = parse_vec(parts[9]);
+                let phase = if pflag == 2 {
+                    Phase::Vapor
+                } else {
+                    Phase::Liquid
+                };
+                if eos.starts_with("CPA-") {
+                    let mut hyd =
+                        HydrateModel::new(build_cpa(comps, eos), param_ref, use_ice).unwrap();
+                    hyd.set_baseline_poynting_dt(!use_ice);
+                    let tvn = hyd.fugacity_water_in_hydrate_tvn(t, v, &z).unwrap();
+                    let tpx_base = hyd
+                        .baseline_fugacity_water_in_hydrate_tpx(t, p, &z, phase)
+                        .unwrap();
+                    let t_melt = hyd.pure_water_melting_temperature(p).unwrap();
+                    assert_close(&format!("{cid}:fug_wh"), tvn.fugacity, exp[0], 1e-8, 1e-8);
+                    assert_close(&format!("{cid}:df_dt"), tvn.df_dt, exp[1], 1e-8, 1e-8);
+                    assert_close(&format!("{cid}:df_dv"), tvn.df_dv, exp[2], 1e-8, 1e-4);
+                    assert_close(&format!("{cid}:tpx_base"), tpx_base, exp[3], 1e-8, 1e-8);
+                    assert_close(&format!("{cid}:t_melt"), t_melt, exp[4], 1e-7, 1e-6);
+                    for (i, &dfn) in tvn.df_dn.iter().enumerate() {
+                        assert_close(&format!("{cid}:df_dn[{i}]"), dfn, exp[5 + i], 1e-8, 1e-7);
+                    }
+                } else {
+                    let mut hyd =
+                        HydrateModel::new(build_cubic(comps, eos), param_ref, use_ice).unwrap();
+                    hyd.set_baseline_poynting_dt(!use_ice);
+                    let tvn = hyd.fugacity_water_in_hydrate_tvn(t, v, &z).unwrap();
+                    let tpx_base = hyd
+                        .baseline_fugacity_water_in_hydrate_tpx(t, p, &z, phase)
+                        .unwrap();
+                    let t_melt = hyd.pure_water_melting_temperature(p).unwrap();
+                    assert_close(&format!("{cid}:fug_wh"), tvn.fugacity, exp[0], 1e-8, 1e-8);
+                    assert_close(&format!("{cid}:df_dt"), tvn.df_dt, exp[1], 1e-8, 1e-8);
+                    assert_close(&format!("{cid}:df_dv"), tvn.df_dv, exp[2], 1e-8, 1e-4);
+                    assert_close(&format!("{cid}:tpx_base"), tpx_base, exp[3], 1e-8, 1e-8);
+                    assert_close(&format!("{cid}:t_melt"), t_melt, exp[4], 1e-7, 1e-6);
+                    for (i, &dfn) in tvn.df_dn.iter().enumerate() {
+                        assert_close(&format!("{cid}:df_dn[{i}]"), dfn, exp[5 + i], 1e-8, 1e-7);
+                    }
+                }
+            }
+            "HYDRATE_CURVE_1PH" => {
+                let (comps, eos, param_ref) = (parts[1], parts[2], parts[3]);
+                let s_flag: i32 = parts[6].parse().unwrap();
+                let z = parse_vec(parts[7]);
+                let t_in = 263.94514142386441_f64;
+                let v_in = 6.1210979165482525e-4_f64;
+                let hyd = HydrateModel::new(build_cubic(comps, eos), param_ref, true).unwrap();
+                let spec = match s_flag {
+                    1 => SinglePhaseHydrateSpec::LogT(t_in.ln()),
+                    2 => SinglePhaseHydrateSpec::LogV(v_in.ln()),
+                    _ => {
+                        let p_in = hyd
+                            .fluid()
+                            .tvn_thermo(t_in, v_in, &z, false)
+                            .unwrap()
+                            .pressure;
+                        SinglePhaseHydrateSpec::LogP(p_in.ln())
+                    }
+                };
+                let pt = hyd
+                    .newton_single_phase_fluid_hydrate_curve(&z, [t_in.ln(), v_in.ln()], spec)
+                    .unwrap();
+                assert_close(&format!("{cid}:T"), pt.temperature, exp[0], 1e-8, 1e-7);
+                assert_close(&format!("{cid}:v"), pt.volume, exp[1], 1e-8, 1e-11);
+                assert_close(&format!("{cid}:P"), pt.pressure, exp[2], 1e-8, 1e-2);
+            }
+            "HYDRATE_CURVE_2PH" => {
+                let (comps, eos, param_ref) = (parts[1], parts[2], parts[3]);
+                let z = parse_vec(parts[5]);
+                let x_init = [
+                    1.9652658382049047e-3,
+                    -3.0268140104256873,
+                    5.5757412839164209,
+                    -7.3985988934060671,
+                    -9.8895239674956770,
+                    0.99,
+                ];
+                let hyd = HydrateModel::new(build_cubic(comps, eos), param_ref, true).unwrap();
+                let pt = hyd
+                    .newton_two_phase_fluid_hydrate_curve(
+                        &z,
+                        &x_init,
+                        TwoPhaseHydrateSpec::Beta(0.99),
+                    )
+                    .unwrap();
+                assert_close(&format!("{cid}:T"), pt.temperature, exp[0], 1e-7, 1e-6);
+                assert_close(&format!("{cid}:P"), pt.pressure, exp[1], 1e-7, 1.0);
+                for (i, &xi) in pt.xvar.iter().enumerate() {
+                    assert_close(&format!("{cid}:xvar[{i}]"), xi, exp[2 + i], 1e-7, 1e-7);
+                }
+            }
+            "HYDRATE_MAP" => {
+                let (comps, eos, param_ref) = (parts[1], parts[2], parts[3]);
+                let p_lo: f64 = parts[4].parse().unwrap();
+                let p_hi: f64 = parts[5].parse().unwrap();
+                let t_lo: f64 = parts[6].parse().unwrap();
+                let z = parse_vec(parts[7]);
+                let hyd = HydrateModel::new(build_cubic(comps, eos), param_ref, true).unwrap();
+                let curve = hyd
+                    .map_hydrate_appearance_curve(&z, p_lo, p_hi, t_lo)
+                    .unwrap();
+                assert!(curve.points.len() >= 10, "{cid}: too few curve points");
+                // Check start and end temperatures/pressures match live Fortran curve endpoints.
+                let first = curve.points.first().unwrap();
+                let last = curve.points.last().unwrap();
+                // Allow matching either ordering (low-P to high-P or high-P to low-P).
+                let (lo_pt, hi_pt) = if first.pressure <= last.pressure {
+                    (first, last)
+                } else {
+                    (last, first)
+                };
+                let (exp_lo_t, exp_lo_p, exp_hi_t, exp_hi_p) = if exp[2] <= exp[6] {
+                    (exp[1], exp[2], exp[5], exp[6])
+                } else {
+                    (exp[5], exp[6], exp[1], exp[2])
+                };
+                assert_close(
+                    &format!("{cid}:T_lo"),
+                    lo_pt.temperature,
+                    exp_lo_t,
+                    5e-4,
+                    5e-2,
+                );
+                assert_close(&format!("{cid}:P_lo"), lo_pt.pressure, exp_lo_p, 1e-3, 5.0);
+                assert_close(
+                    &format!("{cid}:T_hi"),
+                    hi_pt.temperature,
+                    exp_hi_t,
+                    5e-4,
+                    5e-2,
+                );
+                assert_close(&format!("{cid}:P_hi"), hi_pt.pressure, exp_hi_p, 1e-3, 1e3);
+            }
+            other => panic!("unexpected category {other}"),
+        }
+        checked += 1;
+    }
+    assert!(
+        checked >= 35,
+        "expected at least 35 pinned cases, checked {checked}"
+    );
+}
+
+#[test]
+fn solid_water_reference_coupling_closes_melting_point_on_cubic_and_cpa() {
+    for (name, res) in [
+        (
+            "SRK",
+            solid_water_with_fluid_reference(
+                &Cubic::new(CubicKind::SoaveRedlichKwong, &["H2O"]).unwrap(),
+            ),
+        ),
+        (
+            "PR",
+            solid_water_with_fluid_reference(
+                &Cubic::new(CubicKind::PengRobinson, &["H2O"]).unwrap(),
+            ),
+        ),
+        (
+            "CPA-SRK",
+            solid_water_with_fluid_reference(&Cpa::new(&["H2O"]).unwrap()),
+        ),
+    ] {
+        let ice = res.unwrap();
+        let st = ice.state(273.152519, 101325.0).unwrap();
+        assert!(st.volume > 0.0 && st.heat_capacity_p > 0.0, "{name}");
+    }
+
+    // Verify coupled ice fugacity equals liquid water fugacity at (T0_H2O, P0_H2O).
+    let mut seos = SolidEos::new(Cpa::new(&["H2O"]).unwrap());
+    let idx = seos.solid_init("H2O").unwrap();
+    assert_eq!(idx, 0);
+    let sf = seos.solid_gibbs_fugacity(273.152519, 101325.0, 0).unwrap();
+    let fl = seos
+        .fluid()
+        .tp_fugacity(273.152519, 101325.0, &[1.0], Phase::Liquid, false)
+        .unwrap();
+    assert_close(
+        "CPA H2O melting reference fugacity",
+        sf.ln_fugacity,
+        fl.ln_phi[0],
+        1e-10,
+        1e-10,
+    );
+
+    // Physical solid_enthalpy dt matches centered FD of enthalpy (not MW-scaled baseline).
+    let h0 = seos.solid_enthalpy(250.0, 1.0e5, &[1.0]).unwrap();
+    let dt = 1.0e-4;
+    let hp = seos
+        .solid_enthalpy(250.0 + dt, 1.0e5, &[1.0])
+        .unwrap()
+        .value;
+    let hm = seos
+        .solid_enthalpy(250.0 - dt, 1.0e5, &[1.0])
+        .unwrap()
+        .value;
+    assert_close(
+        "H2O physical solid Cp vs FD",
+        h0.dt,
+        (hp - hm) / (2.0 * dt),
+        1e-7,
+        1e-7,
+    );
+}
+
+#[test]
+fn solid_saturation_jacobians_and_fixes_verified_by_fd() {
+    let seos = SolidEos::with_solid(
+        Cubic::new(CubicKind::PengRobinson, &["CO2", "N2"]).unwrap(),
+        "CO2",
+    )
+    .unwrap();
+    let z = [0.95, 0.05];
+    let zs = [1.0, 0.0];
+    let t = 212.0;
+    let p = 1.2e6;
+    let bs = 0.15;
+
+    // 1. satSolid df_dt, df_dp, and exact df_dbeta_sol (fixing Fortran missing /(1-betaSol))
+    let r0 = seos.sat_solid(&z, &zs, t, p, bs, Phase::Vapor).unwrap();
+    let h_t = 1.0e-5;
+    let fd_t = (seos
+        .sat_solid(&z, &zs, t + h_t, p, bs, Phase::Vapor)
+        .unwrap()
+        .f
+        - seos
+            .sat_solid(&z, &zs, t - h_t, p, bs, Phase::Vapor)
+            .unwrap()
+            .f)
+        / (2.0 * h_t);
+    let h_p = 1.0;
+    let fd_p = (seos
+        .sat_solid(&z, &zs, t, p + h_p, bs, Phase::Vapor)
+        .unwrap()
+        .f
+        - seos
+            .sat_solid(&z, &zs, t, p - h_p, bs, Phase::Vapor)
+            .unwrap()
+            .f)
+        / (2.0 * h_p);
+    let h_b = 1.0e-6;
+    let fd_b = (seos
+        .sat_solid(&z, &zs, t, p, bs + h_b, Phase::Vapor)
+        .unwrap()
+        .f
+        - seos
+            .sat_solid(&z, &zs, t, p, bs - h_b, Phase::Vapor)
+            .unwrap()
+            .f)
+        / (2.0 * h_b);
+    assert_close("satSolid df_dt", r0.df_dt, fd_t, 1e-6, 1e-8);
+    assert_close("satSolid df_dp", r0.df_dp, fd_p, 1e-6, 1e-10);
+    assert_close("satSolid exact df_dbs", r0.df_dbeta_sol, fd_b, 1e-6, 1e-8);
+
+    // 2. Three-phase Jacobian matches centered FD for VarFluid and VarSolid
+    let edge = seos.triple_area_edge(&z, 0, true).unwrap();
+    for (mode, beta_var, fixed) in [
+        (ThreePhaseMode::VarFluid, 0.3, 0.05),
+        (ThreePhaseMode::VarFluid, 0.7, 0.05),
+        (ThreePhaseMode::VarSolid, 0.05, 0.6),
+    ] {
+        let xvar = vec![
+            edge.k[0].ln(),
+            edge.k[1].ln(),
+            edge.temperature.ln(),
+            edge.pressure.ln(),
+            beta_var,
+        ];
+        let spec = ThreePhaseSpec::LogP(edge.pressure.ln());
+        let jac = seos
+            .sat_diff_newton_three_ph(&z, &xvar, fixed, spec, mode, 0)
+            .unwrap();
+        let dim = xvar.len();
+        for col in 0..dim {
+            let eps = 1.0e-6;
+            let mut xp = xvar.clone();
+            let mut xm = xvar.clone();
+            xp[col] += eps;
+            xm[col] -= eps;
+            let gp = seos
+                .sat_fun_newton_three_ph(&z, &xp, fixed, spec, mode, 0)
+                .unwrap();
+            let gm = seos
+                .sat_fun_newton_three_ph(&z, &xm, fixed, spec, mode, 0)
+                .unwrap();
+            for row in 0..dim {
+                let fd = (gp[row] - gm[row]) / (2.0 * eps);
+                assert_close(
+                    &format!("3ph jac ({mode:?}) [{row},{col}]"),
+                    jac[row * dim + col],
+                    fd,
+                    1e-5,
+                    1e-6,
+                );
+            }
+        }
+    }
+
+    // 3. Single-component solidFluidEqSingleComp works for BOTH FixedPressure and FixedTemperature
+    let seos_pure = SolidEos::with_solid(
+        Cubic::new(CubicKind::PengRobinson, &["CO2"]).unwrap(),
+        "CO2",
+    )
+    .unwrap();
+    let eq_p = seos_pure
+        .solid_fluid_eq_single_comp(
+            &[1.0],
+            220.0,
+            1.0e7,
+            SolidSaturationSpecification::FixedPressure(1.0e7),
+            Phase::Liquid,
+        )
+        .unwrap();
+    let eq_t = seos_pure
+        .solid_fluid_eq_single_comp(
+            &[1.0],
+            eq_p.temperature,
+            9.0e6,
+            SolidSaturationSpecification::FixedTemperature(eq_p.temperature),
+            Phase::Liquid,
+        )
+        .unwrap();
+    assert_close(
+        "single comp T<->P round trip",
+        eq_t.pressure,
+        eq_p.pressure,
+        1e-8,
+        1.0,
+    );
+}
+
+#[test]
+fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
+    // 1. Binary CO2 + N2: pure solid-vapor below sublimation line, fluid-only above
+    let seos = SolidEos::with_solid(
+        Cubic::new(CubicKind::PengRobinson, &["CO2", "N2"]).unwrap(),
+        "CO2",
+    )
+    .unwrap();
+    let z = [0.95, 0.05];
+
+    // Warm single-phase vapor (no solid)
+    let warm = seos.vls_tp_flash(260.0, 1.0e6, &z).unwrap();
+    assert!(!warm.has_solid());
+    assert!(warm.mass_balance_residual < 1e-12);
+
+    // Cold vapor + solid CO2 coexistence
+    let cold = seos.vls_tp_flash(195.0, 5.0e5, &z).unwrap();
+    assert!(cold.has_solid());
+    assert!(cold.solid_fraction() > 0.1 && cold.solid_fraction() < z[0]);
+    assert!(cold.fugacity_residual < 1e-9);
+    assert!(cold.mass_balance_residual < 1e-12);
+
+    // Ternary CO2 + C1 + N2 VLS 3-phase flash inside VLS region
+    let seos3 = SolidEos::with_solid(
+        Cubic::new(CubicKind::PengRobinson, &["CO2", "C1", "N2"]).unwrap(),
+        "CO2",
+    )
+    .unwrap();
+    let z3 = [0.85, 0.10, 0.05];
+    let pt3 = seos3.three_phase_line_temperature(2.0e6, &z3, 0).unwrap();
+    // Slightly below the solid-appearance temperature at 2 MPa -> 3-phase V+L+S
+    let flash3 = seos3
+        .vls_tp_flash(pt3.temperature - 0.5, 2.0e6, &z3)
+        .unwrap();
+    assert!(flash3.has_solid());
+    assert!(flash3.fugacity_residual < 1e-8);
+    assert!(flash3.mass_balance_residual < 1e-12);
+
+    // 2. VLWS phase mapping validation guards
+    assert!(inverse_phase_mapping_vlws(&[0.5, 0.5], None, None, None, None).is_err());
+    assert!(
+        inverse_phase_mapping_vlws(
+            &[0.5, 0.5],
+            Some(VlwsPhaseInput {
+                fraction: 0.6,
+                composition: &[0.5, 0.5]
+            }),
+            None,
+            None,
+            None
+        )
+        .is_err()
+    );
+    let st = VlsState::new(195.0, 5.0e5, z.to_vec(), cold.phases.clone()).unwrap();
+    let formatted = seos.format_current_phases(&st).unwrap();
+    assert!(formatted.contains("SOLID"));
+
+    // 3. Single-component and mixture solid envelopes
+    let pure_seos = SolidEos::with_solid(
+        Cubic::new(CubicKind::PengRobinson, &["CO2"]).unwrap(),
+        "CO2",
+    )
+    .unwrap();
+    let single_env = pure_seos
+        .solid_envelope_plot_single(&[1.0], 170.0, 1.0e5, true, 2.0e7, 15)
+        .unwrap();
+    assert_eq!(single_env.sublimation.len(), 15);
+    assert_eq!(single_env.fusion.len(), 15);
+    assert!(single_env.sublimation.last().unwrap().1 < single_env.triple_point.1);
+    assert!(single_env.fusion.last().unwrap().1 > single_env.triple_point.1);
+
+    let mix_env = seos
+        .solid_envelope_plot(&[0.98, 0.02], 180.0, 1.0e5, 2.0e7, true, 12)
+        .unwrap();
+    assert!(!mix_env.gs.is_empty());
+    assert!(!mix_env.ls.is_empty());
+    assert!(!mix_env.gls_solid_appearance.is_empty());
+    assert!(mix_env.triple_2.is_some());
+    assert!(mix_env.triple_1.internal_energy.is_some());
+}
+
+#[test]
+fn hydrate_physical_tpx_matches_tvn_and_jacobians_match_fd() {
+    // 1. Kihara fallback selects KALORAZI/DEFAULT cleanly for unknown reference
+    let def_co2 = lookup_kihara_params("CO2", "DEFAULT").unwrap();
+    let unk_co2 = lookup_kihara_params("CO2", "UNKNOWN_REF").unwrap();
+    assert_eq!(def_co2, unk_co2);
+
+    // 2. Physical TPx matches TVn at the exact same (T, P, v, x) state (both Cubic and CPA)
+    for is_cpa in [false, true] {
+        let z = [0.85, 0.1499, 0.0001];
+        let t = 268.0;
+        let p = 2.5e6;
+        if is_cpa {
+            let hyd = HydrateModel::new(Cpa::new(&["CO2", "N2", "H2O"]).unwrap(), "DEFAULT", true)
+                .unwrap();
+            let v = hyd
+                .fluid()
+                .tp_volume(t, p, &z, Phase::Vapor, false)
+                .unwrap()
+                .value;
+            let f_tpx = hyd
+                .fugacity_water_in_hydrate_tpx(t, p, &z, Phase::Vapor)
+                .unwrap();
+            let f_tvn = hyd.fugacity_water_in_hydrate_tvn(t, v, &z).unwrap();
+            assert_close(
+                "CPA hydrate TPx vs TVn",
+                f_tpx,
+                f_tvn.fugacity,
+                1e-10,
+                1e-10,
+            );
+        } else {
+            let hyd = HydrateModel::new(
+                Cubic::new(CubicKind::SoaveRedlichKwong, &["CO2", "N2", "H2O"]).unwrap(),
+                "DEFAULT",
+                true,
+            )
+            .unwrap();
+            let v = hyd
+                .fluid()
+                .tp_volume(t, p, &z, Phase::Vapor, false)
+                .unwrap()
+                .value;
+            let f_tpx = hyd
+                .fugacity_water_in_hydrate_tpx(t, p, &z, Phase::Vapor)
+                .unwrap();
+            let f_tvn = hyd.fugacity_water_in_hydrate_tvn(t, v, &z).unwrap();
+            assert_close(
+                "SRK hydrate TPx vs TVn",
+                f_tpx,
+                f_tvn.fugacity,
+                1e-11,
+                1e-11,
+            );
+
+            // Exact TVn derivatives vs centered FD
+            let eps_t = 1.0e-5 * t;
+            let fd_t = (hyd
+                .fugacity_water_in_hydrate_tvn(t + eps_t, v, &z)
+                .unwrap()
+                .fugacity
+                - hyd
+                    .fugacity_water_in_hydrate_tvn(t - eps_t, v, &z)
+                    .unwrap()
+                    .fugacity)
+                / (2.0 * eps_t);
+            let eps_v = 1.0e-5 * v;
+            let fd_v = (hyd
+                .fugacity_water_in_hydrate_tvn(t, v + eps_v, &z)
+                .unwrap()
+                .fugacity
+                - hyd
+                    .fugacity_water_in_hydrate_tvn(t, v - eps_v, &z)
+                    .unwrap()
+                    .fugacity)
+                / (2.0 * eps_v);
+            assert_close("hydrate df_dt vs FD", f_tvn.df_dt, fd_t, 1e-6, 1e-7);
+            assert_close("hydrate df_dv vs FD", f_tvn.df_dv, fd_v, 1e-6, 1e-4);
+            for i in 0..z.len() {
+                let dn = (1.0e-5 * z[i]).max(1.0e-6);
+                let mut zp = z;
+                let mut zm = z;
+                zp[i] += dn;
+                zm[i] -= dn;
+                let fd_n = (hyd
+                    .fugacity_water_in_hydrate_tvn(t, v, &zp)
+                    .unwrap()
+                    .fugacity
+                    - hyd
+                        .fugacity_water_in_hydrate_tvn(t, v, &zm)
+                        .unwrap()
+                        .fugacity)
+                    / (2.0 * dn);
+                assert_close(
+                    &format!("hydrate df_dn[{i}] vs FD"),
+                    f_tvn.df_dn[i],
+                    fd_n,
+                    1e-6,
+                    1e-6,
+                );
+            }
+        }
+    }
+
+    // 3. Exact Poynting dT derivative matches centered FD
+    let hyd_poynt = HydrateModel::new(
+        Cubic::new(CubicKind::SoaveRedlichKwong, &["CO2", "H2O"]).unwrap(),
+        "DEFAULT",
+        false,
+    )
+    .unwrap();
+    let t_p = 260.0;
+    let p_p = 5.0e6;
+    let res_p = hyd_poynt.poynting_water_ice(t_p, p_p).unwrap();
+    let dt = 1.0e-5;
+    let fd_pt = (hyd_poynt
+        .poynting_water_ice(t_p + dt, p_p)
+        .unwrap()
+        .fugacity
+        - hyd_poynt
+            .poynting_water_ice(t_p - dt, p_p)
+            .unwrap()
+            .fugacity)
+        / (2.0 * dt);
+    assert_close("exact Poynting df_dt vs FD", res_p.df_dt, fd_pt, 1e-7, 1e-7);
+
+    // 4. 1-phase, 2-phase, and 3-phase hydrate curve Jacobians match centered FD
+    let hyd = HydrateModel::new(
+        Cubic::new(CubicKind::SoaveRedlichKwong, &["CO2", "H2O"]).unwrap(),
+        "DEFAULT",
+        true,
+    )
+    .unwrap();
+    let z = [1.0 - 100.0e-6, 100.0e-6];
+    let x1 = [263.945_f64.ln(), (6.121e-4_f64).ln()];
+    for spec in [
+        SinglePhaseHydrateSpec::LogT(x1[0]),
+        SinglePhaseHydrateSpec::LogV(x1[1]),
+        SinglePhaseHydrateSpec::LogP((2.5e6_f64).ln()),
+    ] {
+        let jac = hyd.hyd_single_diff_newton_tv(&z, x1, spec).unwrap();
+        for col in 0..2 {
+            let eps = 1.0e-6;
+            let mut xp = x1;
+            let mut xm = x1;
+            xp[col] += eps;
+            xm[col] -= eps;
+            let gp = hyd.hyd_single_fun_newton_tv(&z, xp, spec).unwrap();
+            let gm = hyd.hyd_single_fun_newton_tv(&z, xm, spec).unwrap();
+            for row in 0..2 {
+                let fd = (gp[row] - gm[row]) / (2.0 * eps);
+                assert_close(
+                    &format!("1ph jac [{row},{col}]"),
+                    jac[row * 2 + col],
+                    fd,
+                    1e-5,
+                    1e-6,
+                );
+            }
+        }
+    }
+
+    let x2 = [
+        1.9652658382049047e-3,
+        -3.0268140104256873,
+        5.5757412839164209,
+        -7.3985988934060671,
+        -9.8895239674956770,
+        0.99,
+    ];
+    for spec in [
+        TwoPhaseHydrateSpec::Beta(0.99),
+        TwoPhaseHydrateSpec::LogP((2.5e6_f64).ln()),
+    ] {
+        let jac = hyd.hyd_twoph_diff_newton_tv(&z, &x2, spec).unwrap();
+        let dim = x2.len();
+        for col in 0..dim {
+            let eps = 1.0e-6;
+            let mut xp = x2;
+            let mut xm = x2;
+            xp[col] += eps;
+            xm[col] -= eps;
+            let gp = hyd.hyd_twoph_fun_newton_tv(&z, &xp, spec).unwrap();
+            let gm = hyd.hyd_twoph_fun_newton_tv(&z, &xm, spec).unwrap();
+            for row in 0..dim {
+                let fd = (gp[row] - gm[row]) / (2.0 * eps);
+                assert_close(
+                    &format!("2ph jac [{row},{col}]"),
+                    jac[row * dim + col],
+                    fd,
+                    1e-5,
+                    1e-5,
+                );
+            }
+        }
+    }
+
+    // 3-phase hydrate curve Jacobian (verifies fixed row 2*nc+1, col 2*nc+5!)
+    let z3 = [0.5, 0.5];
+    let x3 = [
+        4.0,
+        -6.0,
+        5.0,
+        -5.0,
+        275.0_f64.ln(),
+        0.3,
+        (6.0e-4_f64).ln(),
+        (6.0e-5_f64).ln(),
+        (4.0e-5_f64).ln(),
+        0.4,
+        0.3,
+    ];
+    for spec in [
+        ThreePhaseHydrateSpec::BetaW(0.4),
+        ThreePhaseHydrateSpec::LogP((3.0e6_f64).ln()),
+    ] {
+        let jac = hyd.hyd_threeph_diff_newton_tv(&z3, &x3, spec).unwrap();
+        let dim = x3.len();
+        for col in 0..dim {
+            let eps = 1.0e-6;
+            let mut xp = x3;
+            let mut xm = x3;
+            xp[col] += eps;
+            xm[col] -= eps;
+            let gp = hyd.hyd_threeph_fun_newton_tv(&z3, &xp, spec).unwrap();
+            let gm = hyd.hyd_threeph_fun_newton_tv(&z3, &xm, spec).unwrap();
+            for row in 0..dim {
+                let fd = (gp[row] - gm[row]) / (2.0 * eps);
+                assert_close(
+                    &format!("3ph hyd jac [{row},{col}]"),
+                    jac[row * dim + col],
+                    fd,
+                    1e-4,
+                    1e-4,
+                );
+            }
+        }
+    }
+}

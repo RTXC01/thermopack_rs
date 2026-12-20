@@ -129,9 +129,111 @@ impl MbwrFluid {
         Ok(max_rho)
     }
 
+    /// Polish a converged saturation state with up to 4 safeguarded Clapeyron-Newton
+    /// steps to drive `|P_sat(T) - p|` down to machine precision without losing closure.
+    fn polish_saturation(&self, p: f64, mut sat: Saturation, max_density: f64) -> Saturation {
+        for _ in 0..4 {
+            let err = (sat.pressure - p).abs();
+            if err <= 4.0 * f64::EPSILON * p || !sat.dpdt.is_finite() || sat.dpdt == 0.0 {
+                break;
+            }
+            let t_next = sat.temperature + (p - sat.pressure) / sat.dpdt;
+            if !t_next.is_finite() || t_next <= 0.0 || t_next == sat.temperature {
+                break;
+            }
+            if let Ok(cand) = self.saturation_pressure(t_next, max_density)
+                && (cand.pressure - p).abs() < err
+            {
+                sat = cand;
+            } else {
+                break;
+            }
+        }
+        sat
+    }
+
+    /// Resilient bracketed inverse saturation solver that tolerates isolated failed
+    /// coexistence evaluations inside `(lo, hi)` while requiring strict pressure closure.
+    fn solve_saturation_resilient(
+        &self,
+        p: f64,
+        mut lo_sat: Saturation,
+        mut hi_sat: Saturation,
+        max_density: f64,
+        p_tol: f64,
+    ) -> Option<Saturation> {
+        let mut lo = lo_sat.temperature;
+        let mut hi = hi_sat.temperature;
+        for _ in 0..64 {
+            if (lo_sat.pressure - p).abs() <= p_tol {
+                return Some(self.polish_saturation(p, lo_sat, max_density));
+            }
+            if (hi_sat.pressure - p).abs() <= p_tol {
+                return Some(self.polish_saturation(p, hi_sat, max_density));
+            }
+            if hi - lo <= 8.0 * f64::EPSILON * hi.max(1.0) {
+                break;
+            }
+            // Prefer secant / Clapeyron interpolation, falling back to non-midpoint interior
+            // probes if an isolated temperature fails coexistence evaluation.
+            let mut candidates = [f64::NAN; 7];
+            let mut count = 0usize;
+            if hi_sat.pressure > lo_sat.pressure {
+                let t_sec =
+                    lo + (hi - lo) * (p - lo_sat.pressure) / (hi_sat.pressure - lo_sat.pressure);
+                if t_sec > lo && t_sec < hi {
+                    candidates[count] = t_sec;
+                    count += 1;
+                }
+            }
+            if lo_sat.dpdt.is_finite() && lo_sat.dpdt > 0.0 {
+                let t_cl = lo + (p - lo_sat.pressure) / lo_sat.dpdt;
+                if t_cl > lo && t_cl < hi {
+                    candidates[count] = t_cl;
+                    count += 1;
+                }
+            }
+            for &frac in &[
+                0.5,
+                0.381_966_011_250_105_1,
+                0.618_033_988_749_894_9,
+                0.25,
+                0.75,
+            ] {
+                let t_f = lo + frac * (hi - lo);
+                if t_f > lo && t_f < hi && count < candidates.len() {
+                    candidates[count] = t_f;
+                    count += 1;
+                }
+            }
+            let mut advanced = false;
+            for &t_try in &candidates[..count] {
+                if let Ok(sat) = self.saturation_pressure(t_try, max_density) {
+                    if (sat.pressure - p).abs() <= p_tol {
+                        return Some(self.polish_saturation(p, sat, max_density));
+                    }
+                    if sat.pressure < p {
+                        lo = t_try;
+                        lo_sat = sat;
+                    } else {
+                        hi = t_try;
+                        hi_sat = sat;
+                    }
+                    advanced = true;
+                    break;
+                }
+            }
+            if !advanced {
+                break;
+            }
+        }
+        None
+    }
+
     /// Resolve the saturation state at subcritical pressure `p`, bracketing as
-    /// closely to the critical point as coexistence resolves and returning the
-    /// highest resolvable coexistence state if `p` falls inside an unresolved
+    /// closely to the critical point as coexistence resolves (without stopping
+    /// on isolated failed coexistence solves) and returning the highest
+    /// resolvable coexistence state if `p` falls inside an unresolved
     /// near-critical pressure band `(P_sat(T_highest), P_c)`.
     fn resolve_saturation_for_caloric(
         &self,
@@ -160,7 +262,11 @@ impl MbwrFluid {
             let candidate = t_lo_floor + frac * (t_scan_hi - t_lo_floor);
             if let Ok(sat) = self.saturation_pressure(candidate, max_density) {
                 if (sat.pressure - p).abs() <= p_tol {
-                    return Ok(SaturationResolution::Resolved(sat));
+                    return Ok(SaturationResolution::Resolved(self.polish_saturation(
+                        p,
+                        sat,
+                        max_density,
+                    )));
                 }
                 if sat.pressure <= p {
                     lo_sat = Some(sat);
@@ -174,7 +280,11 @@ impl MbwrFluid {
                     }
                     if let Ok(s_low) = self.saturation_pressure(probe, max_density) {
                         if (s_low.pressure - p).abs() <= p_tol {
-                            return Ok(SaturationResolution::Resolved(s_low));
+                            return Ok(SaturationResolution::Resolved(self.polish_saturation(
+                                p,
+                                s_low,
+                                max_density,
+                            )));
                         }
                         if s_low.pressure <= p {
                             lo_sat = Some(s_low);
@@ -190,23 +300,80 @@ impl MbwrFluid {
         ))?;
         let mut t_lo = highest.temperature;
 
-        // Walk coarse-to-fine toward Tc so ordinary pressures terminate on the first probe
-        // while near-critical pressures tighten the lower bracket and track the highest
-        // resolvable coexistence temperature.
+        // Walk coarse-to-fine toward Tc without aborting on an isolated failed
+        // coexistence solve (numerical coexistence availability near Tc is not
+        // strictly monotone in T).
         let mut hi_sat: Option<Saturation> = None;
-        let mut first_fail_t: Option<f64> = None;
         for &eps in &[
             1e-2, 5e-3, 1e-3, 5e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6, 3e-7, 1e-7, 3e-8, 1e-8, 3e-9,
-            1e-9, 3e-10, 1e-10,
+            1e-9, 3e-10, 1e-10, 3e-11, 1e-11,
         ] {
             let candidate = crit.temperature * (1.0 - eps);
             if candidate <= t_lo {
                 continue;
             }
-            match self.saturation_pressure(candidate, max_density) {
-                Ok(sat) => {
+            if let Ok(sat) = self.saturation_pressure(candidate, max_density) {
+                if (sat.pressure - p).abs() <= p_tol {
+                    return Ok(SaturationResolution::Resolved(self.polish_saturation(
+                        p,
+                        sat,
+                        max_density,
+                    )));
+                }
+                if sat.pressure >= p {
+                    hi_sat = Some(sat);
+                    break;
+                }
+                highest = sat;
+                t_lo = sat.temperature;
+            }
+        }
+
+        // If the ladder did not find an upper bracket yet, probe the remaining
+        // near-critical gap (highest.temperature, crit.temperature) via Clapeyron
+        // extrapolation and non-monotone interior probes before declaring unresolved.
+        if hi_sat.is_none() {
+            for _ in 0..6 {
+                if !highest.dpdt.is_finite() || highest.dpdt <= 0.0 {
+                    break;
+                }
+                let t_est = highest.temperature + (p - highest.pressure) / highest.dpdt;
+                if !(t_est > highest.temperature && t_est < crit.temperature) {
+                    break;
+                }
+                if let Ok(sat) = self.saturation_pressure(t_est, max_density) {
                     if (sat.pressure - p).abs() <= p_tol {
-                        return Ok(SaturationResolution::Resolved(sat));
+                        return Ok(SaturationResolution::Resolved(self.polish_saturation(
+                            p,
+                            sat,
+                            max_density,
+                        )));
+                    }
+                    if sat.pressure >= p {
+                        hi_sat = Some(sat);
+                        break;
+                    }
+                    highest = sat;
+                    t_lo = sat.temperature;
+                } else {
+                    break;
+                }
+            }
+        }
+        if hi_sat.is_none() {
+            let span = crit.temperature - highest.temperature;
+            for &frac in &[0.5, 0.25, 0.75, 0.125, 0.875, 0.0625, 0.9375] {
+                let candidate = highest.temperature + frac * span;
+                if candidate <= t_lo || candidate >= crit.temperature {
+                    continue;
+                }
+                if let Ok(sat) = self.saturation_pressure(candidate, max_density) {
+                    if (sat.pressure - p).abs() <= p_tol {
+                        return Ok(SaturationResolution::Resolved(self.polish_saturation(
+                            p,
+                            sat,
+                            max_density,
+                        )));
                     }
                     if sat.pressure >= p {
                         hi_sat = Some(sat);
@@ -215,47 +382,22 @@ impl MbwrFluid {
                     highest = sat;
                     t_lo = sat.temperature;
                 }
-                Err(_) => {
-                    first_fail_t = Some(candidate);
-                    break;
-                }
-            }
-        }
-
-        // If the geometric ladder hit the near-critical resolution boundary while
-        // P_sat(highest) < p, refine the boundary by binary search toward Tc.
-        if hi_sat.is_none() {
-            let mut t_ok = highest.temperature;
-            let mut t_fail = first_fail_t.unwrap_or(crit.temperature);
-            for _ in 0..20 {
-                let mid = 0.5 * (t_ok + t_fail);
-                if mid <= t_ok || mid >= t_fail {
-                    break;
-                }
-                match self.saturation_pressure(mid, max_density) {
-                    Ok(sat) => {
-                        if (sat.pressure - p).abs() <= p_tol {
-                            return Ok(SaturationResolution::Resolved(sat));
-                        }
-                        if sat.pressure >= p {
-                            hi_sat = Some(sat);
-                            break;
-                        }
-                        highest = sat;
-                        t_ok = mid;
-                        t_lo = mid;
-                    }
-                    Err(_) => {
-                        t_fail = mid;
-                    }
-                }
             }
         }
 
         if let Some(upper) = hi_sat {
-            match self.saturation_temperature(p, t_lo, upper.temperature, max_density) {
-                Ok(sat) => Ok(SaturationResolution::Resolved(sat)),
-                Err(_) => Ok(SaturationResolution::UnresolvedNearCritical { highest }),
+            if let Ok(sat) = self.saturation_temperature(p, t_lo, upper.temperature, max_density) {
+                Ok(SaturationResolution::Resolved(self.polish_saturation(
+                    p,
+                    sat,
+                    max_density,
+                )))
+            } else if let Some(sat) =
+                self.solve_saturation_resilient(p, highest, upper, max_density, p_tol)
+            {
+                Ok(SaturationResolution::Resolved(sat))
+            } else {
+                Ok(SaturationResolution::UnresolvedNearCritical { highest })
             }
         } else {
             Ok(SaturationResolution::UnresolvedNearCritical { highest })
@@ -399,6 +541,121 @@ impl MbwrFluid {
         self.caloric_flash(p, entropy, Mode::Entropy, options)
     }
 
+    /// Coupled local 2D `(ln T, ln rho)` Newton correction for homogeneous MBWR
+    /// PH/PS states near the critical point where isobaric `Cp` becomes too steep
+    /// for a temperature-only bracket to close `options.scaled_tolerance`.
+    #[allow(clippy::too_many_arguments)]
+    fn coupled_caloric(
+        &self,
+        p_spec: f64,
+        target: f64,
+        mode: Mode,
+        options: CaloricFlashOptions,
+        branch: FlashPhase,
+        mut t: f64,
+        mut rho: f64,
+    ) -> Result<FlashResult> {
+        let cal_scale = |temp: f64| match mode {
+            Mode::Enthalpy => R * temp,
+            Mode::Entropy => R,
+        };
+        let eval_jac = |temp: f64, dens: f64| -> Result<(f64, f64, f64, f64, f64, f64, f64)> {
+            let v = 1.0 / dens;
+            let st = self.caloric_tv(temp, v, 1.0)?;
+            let p_val = st.pressure.value;
+            let p_ln_t = temp * st.pressure.dt;
+            let p_ln_rho = -v * st.pressure.dv;
+            let (q, q_ln_t, q_ln_rho) = match mode {
+                Mode::Enthalpy => (
+                    st.enthalpy.value,
+                    temp * st.enthalpy.dt,
+                    -v * st.enthalpy.dv,
+                ),
+                Mode::Entropy => (st.entropy.value, temp * st.entropy.dt, -v * st.entropy.dv),
+            };
+            Ok((
+                p_val,
+                p_ln_t,
+                p_ln_rho,
+                q,
+                q_ln_t,
+                q_ln_rho,
+                -st.pressure.dv,
+            ))
+        };
+        let norm = |p: f64, q: f64, temp: f64, dens: f64| -> f64 {
+            ((p - p_spec) / (p_spec.abs() + R * temp * dens))
+                .abs()
+                .max((q - target).abs() / cal_scale(temp))
+        };
+        for iteration in 1..=40.min(options.max_iterations) {
+            if !t.is_finite()
+                || t < options.minimum_temperature
+                || t > options.maximum_temperature
+                || !rho.is_finite()
+                || rho <= 0.0
+            {
+                return Err(Error::NotConverged(
+                    "coupled MBWR caloric trial outside bounds",
+                ));
+            }
+            let (p_val, p_ln_t, p_ln_rho, q, q_ln_t, q_ln_rho, mech) = eval_jac(t, rho)?;
+            let p_scale = p_spec.abs() + R * t * rho;
+            let p_err = (p_val - p_spec).abs();
+            let p_tol = 32.0 * f64::EPSILON * p_scale;
+            let q_err = (q - target).abs() / cal_scale(t);
+            if p_err <= p_tol && q_err <= options.scaled_tolerance && mech > 0.0 {
+                let mut fl = homogeneous(t, p_spec, 1.0 / rho, branch);
+                fl.liquid = vec![1.0];
+                fl.vapor = vec![1.0];
+                fl.iterations = iteration;
+                return Ok(fl);
+            }
+            if !(p_val.is_finite() && p_val > 0.0 && mech.is_finite() && mech > 0.0) {
+                return Err(Error::NotConverged(
+                    "coupled MBWR caloric state is not mechanically stable",
+                ));
+            }
+            let a = p_ln_t / p_spec;
+            let b = p_ln_rho / p_spec;
+            let c = q_ln_t / cal_scale(t);
+            let d = q_ln_rho / cal_scale(t);
+            let det = a * d - b * c;
+            let det_scale = (a * d).abs() + (b * c).abs();
+            if !det.is_finite()
+                || det.abs() <= 64.0 * f64::EPSILON * det_scale.max(f64::MIN_POSITIVE)
+            {
+                return Err(Error::NotConverged(
+                    "singular coupled MBWR caloric Jacobian",
+                ));
+            }
+            let rp = (p_val - p_spec) / p_spec;
+            let rc = (q - target) / cal_scale(t);
+            let d_ln_t = ((-rp * d + b * rc) / det).clamp(-0.25, 0.25);
+            let d_ln_rho = ((c * rp - a * rc) / det).clamp(-0.5, 0.5);
+            let cur_norm = norm(p_val, q, t, rho);
+            let mut frac = 1.0;
+            let mut accepted = None;
+            for _ in 0..28 {
+                let nt = t * (frac * d_ln_t).exp();
+                let nrho = rho * (frac * d_ln_rho).exp();
+                if nt >= options.minimum_temperature
+                    && nt <= options.maximum_temperature
+                    && let Ok((np, _, _, nq, _, _, nmech)) = eval_jac(nt, nrho)
+                    && np > 0.0
+                    && nmech > 0.0
+                    && norm(np, nq, nt, nrho) < cur_norm
+                {
+                    accepted = Some((nt, nrho));
+                    break;
+                }
+                frac *= 0.5;
+            }
+            (t, rho) = accepted.ok_or(Error::NotConverged("coupled MBWR caloric backtracking"))?;
+        }
+        Err(Error::NotConverged("coupled MBWR caloric flash"))
+    }
+
     fn caloric_flash(
         &self,
         p: f64,
@@ -441,31 +698,16 @@ impl MbwrFluid {
                             "positive MBWR latent caloric difference required",
                         ));
                     }
-                    // Account for inverse-saturation temperature uncertainty when classifying
-                    // saturated endpoints (beta = 0 or beta = 1) so forward saturated targets
-                    // stay TwoPhase rather than misclassifying as single-phase.
+                    // Certify every returned coexistence state (including any saturated
+                    // endpoint snap at beta = 0 or beta = 1) against the caller's exact
+                    // caloric residual tolerance `options.scaled_tolerance * cal_scale`
+                    // so neighboring homogeneous states are never reclassified off-target.
                     let cal_scale = match mode {
                         Mode::Enthalpy => R * sat.temperature,
                         Mode::Entropy => R,
                     };
-                    let dt_sat = (2e-10 * p / sat.dpdt.abs().max(1e-30))
-                        .max(64.0 * f64::EPSILON * sat.temperature);
-                    let slope = |st: &MbwrTvProperties| -> f64 {
-                        let cp = st.heat_capacity_p.unwrap_or(0.0).abs();
-                        match mode {
-                            Mode::Enthalpy => cp,
-                            Mode::Entropy => cp / sat.temperature,
-                        }
-                    };
-                    let tol_l = (options.scaled_tolerance * cal_scale)
-                        .max(1e-8 * cal_scale)
-                        .max(4.0 * slope(&l_state) * dt_sat)
-                        .min(0.25 * (v - l));
-                    let tol_v = (options.scaled_tolerance * cal_scale)
-                        .max(1e-8 * cal_scale)
-                        .max(4.0 * slope(&v_state) * dt_sat)
-                        .min(0.25 * (v - l));
-                    if target >= l - tol_l && target <= v + tol_v {
+                    let residual_tol = options.scaled_tolerance * cal_scale;
+                    if target >= l - residual_tol && target <= v + residual_tol {
                         if sat.temperature < options.minimum_temperature
                             || sat.temperature > options.maximum_temperature
                         {
@@ -474,9 +716,12 @@ impl MbwrFluid {
                             ));
                         }
                         let beta = ((target - l) / (v - l)).clamp(0.0, 1.0);
-                        return Ok(split(sat, beta));
+                        let returned_val = (1.0 - beta) * l + beta * v;
+                        if (returned_val - target).abs() <= residual_tol {
+                            return Ok(split(sat, beta));
+                        }
                     }
-                    if target < l - tol_l {
+                    if target < l {
                         phase = FlashPhase::Liquid;
                         options.maximum_temperature =
                             options.maximum_temperature.min(sat.temperature);
@@ -525,13 +770,37 @@ impl MbwrFluid {
             .temperature_guess
             .unwrap_or(c.temperature)
             .clamp(options.minimum_temperature, options.maximum_temperature);
+        let req_phase = match phase {
+            FlashPhase::Liquid => Phase::Liquid,
+            FlashPhase::Vapor => Phase::Vapor,
+            _ => Phase::MinimumGibbs,
+        };
+        let best_seed = std::cell::Cell::new((f64::INFINITY, initial, f64::NAN));
         let evaluate = |t: f64| -> Result<(FlashResult, EquilibriumProperties)> {
             let eq = self.mbwr().prepare_equilibrium(t, max_density)?;
-            let v = eq.volume(p, Phase::MinimumGibbs)?;
+            let v = eq
+                .volume(p, req_phase)
+                .or_else(|_| eq.volume(p, Phase::MinimumGibbs))?;
             let state = self.caloric_tv(t, v, 1.0)?;
+            let val = value(&state);
+            let err = (val - target).abs();
+            if err.is_finite() && err < best_seed.get().0 {
+                best_seed.set((err, t, v));
+            }
             Ok((homogeneous(t, p, v, phase), eq_properties(v, state)))
         };
-        let mut result = solve_scalar(target, mode, initial, options, &evaluate)?;
+        let mut result = match solve_scalar(target, mode, initial, options, &evaluate) {
+            Ok(fl) => fl,
+            Err(Error::NotConverged(_)) => {
+                let (_, seed_t, seed_v) = best_seed.get();
+                if seed_t.is_finite() && seed_v.is_finite() && seed_v > 0.0 {
+                    self.coupled_caloric(p, target, mode, options, phase, seed_t, 1.0 / seed_v)?
+                } else {
+                    return Err(Error::NotConverged("MBWR caloric temperature solve"));
+                }
+            }
+            Err(e) => return Err(e),
+        };
         result.liquid = vec![1.0];
         result.vapor = vec![1.0];
         Ok(result)

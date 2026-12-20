@@ -47,8 +47,18 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   - Selective residual-only / scalar-volume facade routes (`molar_volume_tp`,
     `zfac_tp`, `fugacity_tp`, `enthalpy_tp`, `entropy_tp`, `gibbs_tp`) avoid
     unnecessary `ideal_jet` evaluations and intermediate allocations on
-    `ThermoModel` calls while preserving `Phase::MinimumGibbs` and exact
-    physical derivatives.
+    `ThermoModel` calls. All direct (`total_tp`) and selective (`ThermoModel`)
+    `Phase::MinimumGibbs` routes share one canonical dimensionless residual
+    Gibbs decision (`g = sum_i (n_i / N) * ln_phi_i`, collapsing to
+    `PhaseFlag::Single` only when `|v_l - v_v| <= 1e-12 * max(v_l, v_v)`,
+    otherwise selecting `Liquid` for `g_liq <= g_vap` and `Vapor` for
+    `g_vap < g_liq`). Note on near-coexistence discontinuities: because
+    dimensionless `ln_phi` is reference-state invariant and avoids `H - T*S`
+    cancellation noise, at a knife-edge near-tie (e.g. `C3/R134A`, `IIR`,
+    `[0.6, 0.4]`, `320 K`, `1,434,400.025315989 Pa`) the canonical decision is
+    guaranteed identical across all direct/selective routes and across
+    `"DEFAULT"`/`"IIR"` reference states, even where `c460520`'s unshared
+    `H - T*S` comparison previously rounded onto the opposite branch.
   - Preserves fail-closed `Error::Unsupported` on `fres_ne_tv` and
     `fres_vvv_tv` (matching upstream `TV_CalcFres`).
 - **MBWR completion** — `rust/src/mbwr.rs`, `rust/src/mbwr_density.rs`,
@@ -57,13 +67,17 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   `rust/src/mbwr_caloric/mbwr_response.rs`:
   - Model-specific pure flashes (`tp_flash`, `saturated_flash`, `ph_flash`,
     `ps_flash`, `uv_flash`, `sv_flash`, `equilibrium_tv`) reusing qualified
-    MBWR coexistence and caloric kernels, with tight near-critical upper
-    saturation bracketing (`eps` down to `1e-10` plus binary boundary
-    refinement), certified homogeneous fallback outside any unresolved
-    near-critical saturation band, and scaled caloric endpoint tolerances so
-    forward saturated endpoints (`beta = 0.0` and `beta = 1.0`) preserve
-    `FlashPhase::TwoPhase`, `equilibrium_response == None`, and two-phase
-    acoustic speed.
+    MBWR coexistence and caloric kernels, with non-monotone near-critical upper
+    saturation bracketing (`eps` down to `1e-11`, skipping isolated failed
+    coexistence solves such as `eps = 3e-9` so `Tc * (1 - 3e-10)` resolves,
+    plus Clapeyron extrapolation, resilient interior bracketing, and
+    Clapeyron-Newton polishing), certified homogeneous fallback outside any
+    unresolved near-critical saturation band, coupled 2D `(ln T, ln rho)`
+    homogeneous refinement near steep critical isobars, and strict caloric
+    residual certification (`options.scaled_tolerance * cal_scale`) before
+    accepting any clamped saturated endpoint (`beta = 0.0` or `1.0`) so
+    neighboring homogeneous states (e.g. `T_sat ± 1e-8 K`) are never
+    reclassified off-target.
   - Equilibrium TP response (`equilibrium_response`) and equilibrium speed of
     sound (`equilibrium_speed_of_sound` physical + `baseline_equilibrium_speed_of_sound`).
   - Physical SI `Mbwr::stable_density` filtering every legacy candidate for
@@ -75,10 +89,11 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     separately).
   - Repaired `PreparedMbwrDensity::find_extremum` (fixing Fortran
     `src/mbwr.f90:1443`'s inverted liquid convexity sign and certifying a
-    conditioned `dP/drho` residual plus requested spinodal curvature on every
-    `found = true` exit, including the liquid negative-pressure branch) and
-    `density_meta_extrem` (fixing `newton_density`'s `rho_new = -1` overwrite
-    and only publishing `MetaExtremum` for certified spinodals).
+    conditioned `dP/drho` residual, requested spinodal curvature, and the
+    vapor `P <= p_in` pressure cap on every `found = true` exit, including
+    the liquid negative-pressure branch) and `density_meta_extrem` (fixing
+    `newton_density`'s `rho_new = -1` overwrite and only publishing
+    `MetaExtremum` for certified spinodals).
   - Explicit source-backed legacy metadata diagnostics (`MbwrMetadataStatus`)
     classifying all 65 database fits (`18 DefaultCriticalTable`,
     `14 DefaultCoarseGrid`, `16 ComponentDataOnly`, `1 StoredCriticalOnly`
@@ -152,7 +167,7 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     6. `tv_fres_vvv_noncubic_stops`
     7. `pt_pseudo_c1_co2` vs `pt_pseudo_co2_c1` (component-order asymmetry)
     8. `mbwr_find_extremum_liquid_sign` (inverted convexity guard)
-- **Independent Rust verification** (`tests/residual_eos_completion.rs`, 13 tests):
+- **Independent Rust verification** (`tests/residual_eos_completion.rs`, 15 tests):
   - Strict fixture manifest rejection (empty, bad header, truncated, tag
     mismatch, NaN, duplicate case).
   - Centered finite-difference, Euler homogeneity, zero-mole stability,
@@ -164,17 +179,22 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   - Unconstrained mole derivatives, Euler summability, Gibbs–Duhem identity,
     TV `Fideal` FD checks, strictly positive trace-mole consistency below
     `LOG_CUTOFF` (`1e-120` in TP, `1e-160` in TV), preserved zero-mole
-    regularization, and selective `ThermoModel` facade equivalence across
-    `Vapor`, `Liquid`, and `MinimumGibbs` for `MultiparameterIdealMixture`.
+    regularization, selective `ThermoModel` facade equivalence across
+    `Vapor`, `Liquid`, and `MinimumGibbs`, and canonical near-coexistence
+    (`C3/R134A`, `IIR`/`DEFAULT`, `320 K`, `1,434,400.025315989 Pa`) full-payload
+    agreement across all direct and selective routes for
+    `MultiparameterIdealMixture`.
   - MBWR `TP`/`PH`/`PS`/`UV`/`SV`/equilibrium-`TV` round-trips, near-critical
-    latent (`190.5535317666352 K`) and near-`Pc` homogeneous (`250 K,
-    4,598,869.97 Pa`) PH/PS round-trips, saturated endpoint (`beta = 0.0` and
-    `1.0`) PH/PS phase/response/sound preservation, isentropic FD for
+    latent (`190.5535317666352 K` and non-monotone `Tc * (1 - 3e-10)`),
+    near-`Pc` homogeneous (`250 K, 4,598,869.97 Pa`), both sides of both
+    near-critical (`±1e-8 K`) and ordinary (`150 K ± 1e-5 K`) saturated
+    endpoints verifying strict caloric closure and phase/response/sound
+    preservation, unresolved-band fail-closed rejection, isentropic FD for
     homogeneous & two-phase speed of sound, physical bounded-fallback vs
-    baseline `stable_density` (including `C3` 407 K / 100 MPa and `N2` 139 K /
-    100 MPa), certified vapor & liquid `find_extremum` & `density_meta_extrem`
-    (rejecting stalled pressure-cap and supercritical iterates), and exhaustive
-    65-record `MbwrMetadataStatus` audit.
+    baseline `stable_density` (`C3` 407 K / 100 MPa and `N2` 139 K / 100 MPa),
+    certified vapor & liquid `find_extremum` & `density_meta_extrem` (including
+    spinodal-seeded vapor cap enforcement at `1 MPa` vs `2 MPa`), and
+    exhaustive 65-record `MbwrMetadataStatus` audit.
   - PeTS SAFT hooks, de Broglie scaling, capped pair potential, homogeneous &
     two-phase response/sound isentropic FD, malformed pure-split rejection, and
     `fres_vvv` FD.

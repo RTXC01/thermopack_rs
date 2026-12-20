@@ -2796,6 +2796,12 @@ impl ThermoModel {
                 res.phase_found = PhaseFlag::Single;
                 return Ok(res);
             }
+            if matches!(self.eos, ThermoEos::MultiparameterIdealMixture(_)) {
+                // Delegate directly so `thermo` uses the exact same canonical
+                // minimum-Gibbs comparison and tie rule as `total_tp` and all
+                // selective `MultiparameterIdealMixture` facade routes.
+                return self.thermo_single_branch(t, p, &x, Phase::MinimumGibbs);
+            }
             let liq = self.thermo_single_branch(t, p, &x, Phase::Liquid)?;
             let vap = self.thermo_single_branch(t, p, &x, Phase::Vapor)?;
             let g_liq: f64 = x.iter().zip(&liq.ln_phi).map(|(xi, f)| xi * f).sum();
@@ -2890,7 +2896,7 @@ impl ThermoModel {
                     ));
                 }
                 let nc = x.len();
-                let (ln_phi, dlnphi_dt, dlnphi_dp, volume, phase_found) =
+                let (ln_phi, dlnphi_dt, dlnphi_dp, volume, phase_found, single_root) =
                     m.fugacity_tp(t, p, x, phase)?;
                 Ok(TpFugacityResult {
                     ln_phi,
@@ -2898,7 +2904,11 @@ impl ThermoModel {
                     dlnphi_dp,
                     dlnphi_dn: vec![0.0; nc * nc],
                     volume,
-                    phase_found: PhaseFlag::from(phase_found),
+                    phase_found: if single_root {
+                        PhaseFlag::Single
+                    } else {
+                        PhaseFlag::from(phase_found)
+                    },
                 })
             }
             ThermoEos::Cubic(cubic) if self.apparent.is_none() => {

@@ -2594,3 +2594,374 @@ fn meos_ideal_mixture_trace_moles_and_selective_facade_equivalence() {
         }
     }
 }
+
+#[test]
+fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
+    let fluid = MbwrFluid::new(MbwrKind::Mbwr32, "C1").unwrap();
+    let default_tol = thermopack_rs::CaloricFlashOptions::default().scaled_tolerance;
+
+    // PRRT_kwDOVJkJcc7GxeQ3: homogeneous states just outside BOTH near-critical endpoints
+    // must NOT be snapped into TwoPhase; they must recover homogeneous phase, response, sound,
+    // and close H/S within the requested scaled_tolerance!
+    let t_nc = 190.553_531_766_635_2;
+    let p_nc = fluid.saturated_flash(t_nc, 0.5).unwrap().pressure;
+    for (label, dt_off, expected_phase) in [
+        ("near-crit liquid side", -1.0e-8, FlashPhase::Liquid),
+        ("near-crit vapor side", 1.0e-8, FlashPhase::Vapor),
+    ] {
+        let fl_fwd = fluid.tp_flash(t_nc + dt_off, p_nc).unwrap();
+        assert_eq!(fl_fwd.phase, expected_phase, "{label} forward phase");
+        let props_fwd = fluid.equilibrium_properties(&fl_fwd).unwrap();
+        let resp_fwd = fluid
+            .equilibrium_response(&fl_fwd)
+            .unwrap()
+            .expect("homogeneous forward response");
+        let c_fwd = fluid.equilibrium_speed_of_sound(&fl_fwd).unwrap();
+
+        let ph = fluid.ph_flash(p_nc, props_fwd.enthalpy).unwrap();
+        assert_eq!(
+            ph.phase, expected_phase,
+            "{label} PH must remain homogeneous"
+        );
+        let ph_v = if expected_phase == FlashPhase::Liquid {
+            ph.liquid_volume.expect("liquid volume")
+        } else {
+            ph.vapor_volume.expect("vapor volume")
+        };
+        let ph_tv = fluid.caloric_tv(ph.temperature, ph_v, 1.0).unwrap();
+        assert!(
+            (ph_tv.enthalpy.value - props_fwd.enthalpy).abs() <= default_tol * R * ph.temperature,
+            "{label} PH TV residual exceeded tolerance: diff={}",
+            (ph_tv.enthalpy.value - props_fwd.enthalpy).abs()
+        );
+        let ph_props = fluid.equilibrium_properties(&ph).unwrap();
+        assert!(
+            (ph_props.enthalpy - props_fwd.enthalpy).abs()
+                <= 10.0 * default_tol * R * ph.temperature,
+            "{label} PH recomputed residual exceeded 1-ULP conditioning bound: diff={}",
+            (ph_props.enthalpy - props_fwd.enthalpy).abs()
+        );
+        let ph_resp = fluid
+            .equilibrium_response(&ph)
+            .unwrap()
+            .expect("homogeneous PH response");
+        assert_close(
+            &format!("{label} PH Cp"),
+            ph_resp.heat_capacity,
+            resp_fwd.heat_capacity,
+            1e-4,
+            1.0,
+        );
+        assert_close(
+            &format!("{label} PH sound"),
+            fluid.equilibrium_speed_of_sound(&ph).unwrap(),
+            c_fwd,
+            1e-4,
+            1e-2,
+        );
+
+        let ps = fluid.ps_flash(p_nc, props_fwd.entropy).unwrap();
+        assert_eq!(
+            ps.phase, expected_phase,
+            "{label} PS must remain homogeneous"
+        );
+        let ps_v = if expected_phase == FlashPhase::Liquid {
+            ps.liquid_volume.expect("liquid volume")
+        } else {
+            ps.vapor_volume.expect("vapor volume")
+        };
+        let ps_tv = fluid.caloric_tv(ps.temperature, ps_v, 1.0).unwrap();
+        assert!(
+            (ps_tv.entropy.value - props_fwd.entropy).abs() <= default_tol * R,
+            "{label} PS TV residual exceeded tolerance: diff={}",
+            (ps_tv.entropy.value - props_fwd.entropy).abs()
+        );
+        let ps_props = fluid.equilibrium_properties(&ps).unwrap();
+        assert!(
+            (ps_props.entropy - props_fwd.entropy).abs() <= 10.0 * default_tol * R,
+            "{label} PS recomputed residual exceeded 1-ULP conditioning bound: diff={}",
+            (ps_props.entropy - props_fwd.entropy).abs()
+        );
+        let ps_resp = fluid
+            .equilibrium_response(&ps)
+            .unwrap()
+            .expect("homogeneous PS response");
+        assert_close(
+            &format!("{label} PS Cp"),
+            ps_resp.heat_capacity,
+            resp_fwd.heat_capacity,
+            1e-4,
+            1.0,
+        );
+        assert_close(
+            &format!("{label} PS sound"),
+            fluid.equilibrium_speed_of_sound(&ps).unwrap(),
+            c_fwd,
+            1e-4,
+            1e-2,
+        );
+    }
+
+    // Both sides of both ordinary endpoints at 150 K (saturated endpoints stay TwoPhase with
+    // exact caloric closure; neighboring subcooled liquid & superheated vapor stay homogeneous).
+    let p_150 = fluid.saturated_flash(150.0, 0.0).unwrap().pressure;
+    for (label, dt_off, expected_phase) in [
+        ("150K subcooled liquid", -1.0e-5, FlashPhase::Liquid),
+        ("150K superheated vapor", 1.0e-5, FlashPhase::Vapor),
+    ] {
+        let fl_fwd = fluid.tp_flash(150.0 + dt_off, p_150).unwrap();
+        let props_fwd = fluid.equilibrium_properties(&fl_fwd).unwrap();
+        let c_fwd = fluid.equilibrium_speed_of_sound(&fl_fwd).unwrap();
+        let ph = fluid.ph_flash(p_150, props_fwd.enthalpy).unwrap();
+        let ps = fluid.ps_flash(p_150, props_fwd.entropy).unwrap();
+        assert_eq!(ph.phase, expected_phase, "{label} PH phase");
+        assert_eq!(ps.phase, expected_phase, "{label} PS phase");
+        assert!(fluid.equilibrium_response(&ph).unwrap().is_some());
+        assert!(fluid.equilibrium_response(&ps).unwrap().is_some());
+        assert_close(
+            &format!("{label} PH sound"),
+            fluid.equilibrium_speed_of_sound(&ph).unwrap(),
+            c_fwd,
+            1e-5,
+            1e-3,
+        );
+        assert_close(
+            &format!("{label} PS sound"),
+            fluid.equilibrium_speed_of_sound(&ps).unwrap(),
+            c_fwd,
+            1e-5,
+            1e-3,
+        );
+    }
+
+    // PRRT_kwDOVJkJcc7GxeQ4: non-monotone near-critical availability at Tc * (1 - 3e-10)
+    // must NOT abort on the earlier isolated failure at eps = 3e-9.
+    let crit = fluid.mbwr().critical_point().unwrap();
+    let t_3e10 = crit.temperature * (1.0 - 3.0e-10);
+    let sat_3e10 = fluid.saturated_flash(t_3e10, 0.5).unwrap();
+    let props_3e10 = fluid.equilibrium_properties(&sat_3e10).unwrap();
+    let ph_3e10 = fluid
+        .ph_flash(sat_3e10.pressure, props_3e10.enthalpy)
+        .unwrap();
+    let ps_3e10 = fluid
+        .ps_flash(sat_3e10.pressure, props_3e10.entropy)
+        .unwrap();
+    assert_eq!(ph_3e10.phase, FlashPhase::TwoPhase);
+    assert_eq!(ps_3e10.phase, FlashPhase::TwoPhase);
+    let ph_3e10_props = fluid.equilibrium_properties(&ph_3e10).unwrap();
+    let ps_3e10_props = fluid.equilibrium_properties(&ps_3e10).unwrap();
+    assert!(
+        (ph_3e10_props.enthalpy - props_3e10.enthalpy).abs()
+            <= 10.0 * default_tol * R * ph_3e10.temperature,
+        "3e-10 PH closure diff={}",
+        (ph_3e10_props.enthalpy - props_3e10.enthalpy).abs()
+    );
+    assert!(
+        (ps_3e10_props.entropy - props_3e10.entropy).abs() <= 10.0 * default_tol * R,
+        "3e-10 PS closure diff={}",
+        (ps_3e10_props.entropy - props_3e10.entropy).abs()
+    );
+    assert_close("3e-10 PH T", ph_3e10.temperature, t_3e10, 1e-8, 1e-7);
+    assert_close("3e-10 PS T", ps_3e10.temperature, t_3e10, 1e-8, 1e-7);
+
+    // Genuinely unresolved near-critical target inside the unresolvable band fails closed.
+    let p_unresolved = crit.pressure * (1.0 - 1.0e-14);
+    let h_crit = fluid
+        .caloric_tv(crit.temperature, crit.volume, 1.0)
+        .unwrap()
+        .enthalpy
+        .value;
+    assert!(
+        fluid.ph_flash(p_unresolved, h_crit).is_err(),
+        "unresolved near-critical latent target must fail closed"
+    );
+}
+
+#[test]
+fn meos_ideal_mixture_canonical_min_gibbs_decision_near_coexistence() {
+    // PRRT_kwDOVJkJcc7GxeQ6: at a near-coexistence discontinuity, direct total_tp and EVERY
+    // selective ThermoModel facade route (including thermo phase reporting) must select the
+    // exact same branch and full payload, independent of ideal-gas reference state.
+    let z = [0.6, 0.4];
+    let t = 320.0;
+    let p_coex = 1_434_400.025_315_989;
+
+    let mix_iir =
+        MultiparameterIdealMixture::with_reference_state(&["C3", "R134A"], MeosReferenceState::Iir)
+            .unwrap();
+    let tm_iir = ThermoModel::init_multiparameter("C3,R134A", "NIST_MEOS_MIX", "IIR").unwrap();
+    let mix_def = MultiparameterIdealMixture::new(&["C3", "R134A"]).unwrap();
+    let tm_def = ThermoModel::init_multiparameter("C3,R134A", "NIST_MEOS_MIX", "DEFAULT").unwrap();
+
+    let st_iir = mix_iir
+        .total_tp(t, p_coex, &z, Phase::MinimumGibbs)
+        .unwrap();
+    let st_def = mix_def
+        .total_tp(t, p_coex, &z, Phase::MinimumGibbs)
+        .unwrap();
+    // Reference-state invariance of canonical dimensionless residual Gibbs decision:
+    assert_eq!(st_iir.phase_found, st_def.phase_found);
+    assert_close(
+        "coex IIR vs DEFAULT vol",
+        st_iir.volume,
+        st_def.volume,
+        1e-14,
+        1e-16,
+    );
+
+    for (label, st, tm) in [("IIR", &st_iir, &tm_iir), ("DEFAULT", &st_def, &tm_def)] {
+        let vol_scalar = tm
+            .volume_tp_value(t, p_coex, &z, Phase::MinimumGibbs)
+            .unwrap();
+        let vol = tm
+            .specific_volume(t, p_coex, &z, Phase::MinimumGibbs)
+            .unwrap();
+        let zf = tm.zfac(t, p_coex, &z, Phase::MinimumGibbs).unwrap();
+        let th = tm.thermo(t, p_coex, &z, Phase::MinimumGibbs).unwrap();
+        let h_tot = tm
+            .enthalpy(t, p_coex, &z, Phase::MinimumGibbs, false)
+            .unwrap();
+        let h_res = tm
+            .enthalpy(t, p_coex, &z, Phase::MinimumGibbs, true)
+            .unwrap();
+        let s_tot = tm
+            .entropy(t, p_coex, &z, Phase::MinimumGibbs, false)
+            .unwrap();
+        let s_res = tm
+            .entropy(t, p_coex, &z, Phase::MinimumGibbs, true)
+            .unwrap();
+        let g_tot = tm.gibbs(t, p_coex, &z, Phase::MinimumGibbs, false).unwrap();
+        let g_res = tm
+            .residual_gibbs(t, p_coex, &z, Phase::MinimumGibbs)
+            .unwrap();
+
+        assert_close(
+            &format!("{label} volume_tp_value"),
+            vol_scalar,
+            st.volume,
+            1e-14,
+            1e-16,
+        );
+        assert_close(
+            &format!("{label} specific_volume"),
+            vol.value,
+            st.volume,
+            1e-14,
+            1e-16,
+        );
+        assert_close(
+            &format!("{label} specific_volume.dt"),
+            vol.dt,
+            st.volume_dt,
+            1e-13,
+            1e-15,
+        );
+        assert_close(
+            &format!("{label} specific_volume.dp"),
+            vol.dp,
+            st.volume_dp,
+            1e-13,
+            1e-18,
+        );
+        assert_close(
+            &format!("{label} zfac"),
+            zf.value,
+            st.compressibility_factor,
+            1e-14,
+            1e-15,
+        );
+        assert_close(
+            &format!("{label} thermo.volume"),
+            th.volume,
+            st.volume,
+            1e-14,
+            1e-16,
+        );
+        assert_eq!(
+            th.phase_found,
+            thermopack_rs::eosdata::PhaseFlag::from(st.phase_found),
+            "{label} thermo phase_found must match distinct-volume branch decision"
+        );
+        assert_close(
+            &format!("{label} gibbs.dp == volume"),
+            g_tot.dp,
+            st.volume,
+            1e-14,
+            1e-16,
+        );
+        assert_close(
+            &format!("{label} H_tot"),
+            h_tot.value,
+            st.enthalpy,
+            1e-13,
+            1e-9,
+        );
+        assert_close(
+            &format!("{label} H_res"),
+            h_res.value,
+            st.residual_enthalpy,
+            1e-13,
+            1e-9,
+        );
+        assert_close(
+            &format!("{label} S_tot"),
+            s_tot.value,
+            st.entropy,
+            1e-13,
+            1e-11,
+        );
+        assert_close(
+            &format!("{label} S_res"),
+            s_res.value,
+            st.residual_entropy,
+            1e-13,
+            1e-11,
+        );
+        assert_close(
+            &format!("{label} G_tot"),
+            g_tot.value,
+            st.gibbs_energy,
+            1e-13,
+            1e-9,
+        );
+        assert_close(
+            &format!("{label} G_res"),
+            g_res.value,
+            st.residual_gibbs_energy,
+            1e-13,
+            1e-9,
+        );
+        for i in 0..2 {
+            assert_close(
+                &format!("{label} ln_phi[{i}]"),
+                th.ln_phi[i],
+                st.ln_fugacity_coefficients[i],
+                1e-14,
+                1e-15,
+            );
+            assert_close(
+                &format!("{label} vol.dn[{i}]"),
+                vol.dn[i],
+                st.volume_dn[i],
+                1e-13,
+                1e-15,
+            );
+            assert_close(
+                &format!("{label} mu[{i}]"),
+                g_tot.dn[i],
+                st.chemical_potentials[i],
+                1e-13,
+                1e-9,
+            );
+        }
+    }
+
+    // Supercritical single-root state reports PhaseFlag::Single in thermo(MinimumGibbs).
+    let th_sup = tm_def
+        .thermo(420.0, 5.0e6, &z, Phase::MinimumGibbs)
+        .unwrap();
+    assert_eq!(
+        th_sup.phase_found,
+        thermopack_rs::eosdata::PhaseFlag::Single
+    );
+}

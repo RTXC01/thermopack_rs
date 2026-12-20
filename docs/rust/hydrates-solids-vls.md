@@ -44,16 +44,21 @@ native Rust port of:
   `specific_entropy_vlws`, `format_current_phases`, validating every phase's
   finiteness, non-negativity, and normalization independently before bulk closure),
   and `SolidEos::vls_tp_flash` evaluating every registered solid present in the
-  feed, solving `S+fluid` directly in the well-scaled residual-fluid composition
-  coordinate `u = z*[is]` with direct component balances and certified fugacity
-  residuals (preserving trace-component closure down to `z_non_s = 1e-14`),
-  resolving homogeneous phases directly under the coupled EOS (including CPA),
-  reusing `two_phase_tp_flash` stability evidence to short-circuit certified
-  `S+fluid` branches without redundant convex fallbacks, certifying the common
-  tangent of every `V+L+S` candidate against competing fluid roots and simplex
-  trial compositions (re-seeding destabilizing trials or propagating
-  `Error::NotConverged`), and returning explicit `Error::Unsupported` for unported
-  CPA mixture VLE stability/splits or simultaneous multi-solid precipitation.
+  feed (restricting the pure-solid shortcut to genuinely pure feeds with zero
+  non-solid components), solving `S+fluid` directly in the well-scaled
+  residual-fluid composition coordinate `u = z*[is]` with direct component
+  balances and certified fugacity residuals (preserving positive trace-component
+  inventory down to `z_non_s = 1e-15`), resolving homogeneous phases directly
+  under the coupled EOS (including CPA), reusing `two_phase_tp_flash` stability
+  evidence to short-circuit certified `S+fluid` branches without redundant
+  convex fallbacks, qualifying fluid-only candidates' tangent planes before
+  accepting a fluid-only split or ruling out solid formation (attempting
+  competing fluid-branch and solid-branch recovery or propagating
+  `Error::NotConverged`), solving ternary 3-phase `V+L+S` via a feed-independent
+  4x4 chemical-equilibrium system with exact 2x2 lever-rule verification and
+  common-tangent certification against competing fluid roots and simplex trial
+  compositions, and returning explicit `Error::Unsupported` for unported CPA
+  mixture VLE stability/splits or simultaneous multi-solid precipitation.
 - **Clathrate hydrates (`hydrate.rs`, `hydrate_curves.rs`)**: Ports structure I
   (sI) van der Waals–Platteeuw cell model with all 7 shipped Kihara database
   records (covering `CO2` and `C1`; non-guest / unlisted species such as `N2`,
@@ -114,7 +119,8 @@ source parity (especially where upstream Fortran has defects):
 - Centered finite-difference verification of physical `H2O` `solid_enthalpy` `dt` (without double molar-mass scaling).
 - Centered finite-difference verification of `sat_solid` (`df_dt`, `df_dp`, exact `df_dbeta_sol`) and `sat_diff_newton_three_ph` across `Triple`, `VarFluid` (`beta = 0.3, 0.7`), and `VarSolid`, including inactive zero-feed components (`z = [0.95, 0.05, 0.0]`).
 - `solid_fluid_eq_single_comp` `FixedPressure <-> FixedTemperature` round-trip closure.
-- `vls_tp_flash` phase-identity, fugacity (`< 1e-10`), common-tangent stability, and material-balance (`< 1e-12`) verification across single-phase vapor, binary `S+V`, trace-nonfreezing `PR CO2/N2` (`195 K / 500 kPa`, `z_N2 = 1e-6` and `1e-8`, matching independent vapor-space bisection `y_CO2 = 0.2235422949490763`, `beta_v = z_N2 / (1 - y_CO2)` with `fug < 1e-11`, `bal < 1e-14`, and liquid trial `TPD > +0.3`), ternary `208 K / 3 MPa` stable `V+S` (`PR CO2/C1/N2`, `z = [0.92, 0.056, 0.024]`, confirming unstable `S+L` is rejected), all five genuine ternary 3-phase `V+L+S` benchmark states (`PR CO2/C1/N2`, `212.9..213.3 K / 3 MPa`), common-tangent-certified `PR CO2/C1/H2O` `208 K / 3 MPa` `V+L+S` (`z = [0.75, 0.125, 0.125]`, rejecting metastable `L2+L1+S` and converging to `Vapor(C1-rich) + Liquid(H2O-rich) + Solid(CO2)` with `fug < 1e-12`, `bal < 1e-14`, and `TPD >= 0` at `w = [0.125, 0.874999, 1e-6]`; an offline 15,876-state ternary stability scan across 6 PR mixtures found `0` unstable/unclosed returns), pure-H2O CPA vapor (`373.15 K / 50 kPa`, `v ≈ 0.061153 m^3/mol`) and ice, explicit `Error::Unsupported` for CPA mixtures, multi-solid registration (`CO2` + `H2O`, confirming pure-water feed resolves to solid ice and simultaneous dual-solid precipitation returns `Error::Unsupported`), and `inverse_phase_mapping_vlws` / `VlsState::new` per-phase validation (including globally balancing negative and unnormalized phase inputs).
+- `vls_tp_flash` phase-identity, fugacity (`< 1e-10`), common-tangent stability, and material-balance (`< 1e-12`) verification across single-phase vapor, binary `S+V`, trace-nonfreezing `PR CO2/N2` (`195 K / 500 kPa`, `z_N2 = 1e-6`, `1e-8`, and `1e-15`, matching independent vapor-space bisection `y_CO2 = 0.2235422949490763`, `beta_v = z_N2 / (1 - y_CO2)`, relative nitrogen inventory closure `< 1e-10`, `fug < 1e-11`, `bal < 1e-14`, and liquid trial `TPD > +0.3`), ternary `208 K / 3 MPa` stable `V+S` (`PR CO2/C1/N2`, `z = [0.92, 0.056, 0.024]`, confirming unstable `S+L` is rejected), all five genuine ternary 3-phase `V+L+S` benchmark states (`PR CO2/C1/N2`, `212.9..213.3 K / 3 MPa`), common-tangent-certified feed-independent `PR CO2/C1/H2O` `208 K / 3 MPa` `V+L+S` across all four feeds `[0.75, 0.125, 0.125]`, `[0.5, 0.25, 0.25]` (`[0.29216139, 0.25021983, 0.45761878]`, rejecting the metastable fluid-only `L2+L1` split that had `TPD = -0.2002` and wrongly ruled out solid), `[0.75, 0.10, 0.15]` (`[0.11686455585054, 0.15013191524223, 0.73300352890723]`), and `[0.92, 0.056, 0.024]` (all converging to the invariant `Vapor(C1-rich) + Liquid(H2O-rich) + Solid(CO2)` pair with `fug < 1e-11`, `bal < 1e-13`, and `TPD >= 0` across competing trials), fluid-only tangent qualification on `PR CO2/C1/H2O` without solids registered (never returning an uncertified metastable split), pure-H2O CPA vapor (`373.15 K / 50 kPa`, `v ≈ 0.061153 m^3/mol`) and ice, explicit `Error::Unsupported` for CPA mixtures, multi-solid registration (`CO2` + `H2O`, confirming pure-water feed resolves to solid ice and simultaneous dual-solid precipitation returns `Error::Unsupported`), and `inverse_phase_mapping_vlws` / `VlsState::new` per-phase validation (including globally balancing negative and unnormalized phase inputs).
+- Sampled offline ternary stability screening across 15,876 `(T, P, z)` states (6 PR mixtures: `CO2/C1/N2`, `CO2/C1/H2O`, `CO2/N2/H2O`, `H2O/C1/C2`, `CO2/C1/C3`, `CO2/N2/C2`; checking all returned fluid-only and solid-bearing states against a 16x16 simplex fluid TPD grid plus solid chemical potential): `15,113` `Ok` returns with `0` unstable or unclosed returns (`minTPD >= -1e-5`, `fug <= 1e-8`, `bal <= 1e-8`), and `763` explicit `Err(NotConverged)` outcomes (`CO2/C1/N2`: 0 err; `CO2/C1/H2O`: 327 err; `CO2/N2/H2O`: 375 err; `H2O/C1/C2`: 20 err; `CO2/C1/C3`: 37 err; `CO2/N2/C2`: 4 err — failing closed in 3-fluid-phase `V+L1+L2` / `L1+L2+S` or strongly immiscible regimes outside 2-fluid / single-solid `V+L+S` scope).
 - Physical `fugacity_water_in_hydrate_tpx == fugacity_water_in_hydrate_tvn` agreement on both `Cubic` (SRK) and `Cpa` (CPA-SRK) mixtures, plus one-sided FD regression of zero-loading guest mole derivative `df_dn[CO2]` on SRK `C1/CO2/H2O` at `270 K`, `1e-3 m^3`, `n = [0.99, 0.0, 0.01]`.
 - Strict fixture-manifest validation in `tests/hydrates_solids_vls.rs` with negative tests rejecting truncated (35-row), wrong-header, wrong-scalar-count, `NaN`, and tag-mismatched override files.
 - Centered finite-difference verification of `fugacity_water_in_hydrate_tvn` (`df_dt`, `df_dv`, `df_dn`), exact `poynting_water_ice` `df_dt`, and all three hydrate curve analytic Jacobians (`hyd_single_diff_newton_tv`, `hyd_twoph_diff_newton_tv`, and the fixed `hyd_threeph_diff_newton_tv` row `2*nc+1`).
@@ -140,25 +146,29 @@ assemblage:
 
 | Benchmark | Median | Min | Max | Checksum |
 |---|---:|---:|---:|---:|
-| `solid_eos_h2o_srk_thermo` | 167.6 ns | 163.0 ns | 227.7 ns | `-5.039064e5` |
-| `solid_eos_co2_pr_thermo` | 180.5 ns | 169.5 ns | 224.2 ns | `-1.677577e5` |
-| `solid_eos_h2o_cpa_thermo` | 168.8 ns | 162.9 ns | 218.7 ns | `-4.752802e5` |
-| `hydrate_langmuir_kihara_co2_n2_h2o` | 3.27 us | 3.17 us | 3.55 us | `1.701844e0` |
-| `hydrate_fugacity_tvn_srk` | 5.80 us | 5.36 us | 5.86 us | `1.771705e6` |
-| `hydrate_fugacity_tvn_cpa` | 33.42 us | 31.62 us | 40.79 us | `1.444775e6` |
-| `hydrate_curve_2ph_newton_srk` | 75.75 us | 75.48 us | 76.50 us | `5.294676e5` |
-| `solid_three_phase_line_co2_n2` | 410.64 us | 395.84 us | 412.69 us | `4.315541e5` |
-| `vls_tp_flash_binary_sv` | 40.03 us | 39.83 us | 42.71 us | `1.873007e3` |
-| `vls_tp_flash_ternary_vls` | 395.68 us | 389.37 us | 456.07 us | `2.779310e2` |
+| `solid_eos_h2o_srk_thermo` | 166.6 ns | 163.9 ns | 221.2 ns | `-5.039064e5` |
+| `solid_eos_co2_pr_thermo` | 173.8 ns | 166.6 ns | 210.1 ns | `-1.677577e5` |
+| `solid_eos_h2o_cpa_thermo` | 164.7 ns | 161.5 ns | 209.7 ns | `-4.752802e5` |
+| `hydrate_langmuir_kihara_co2_n2_h2o` | 3.53 us | 3.31 us | 3.59 us | `1.701844e0` |
+| `hydrate_fugacity_tvn_srk` | 5.78 us | 5.69 us | 6.19 us | `1.771705e6` |
+| `hydrate_fugacity_tvn_cpa` | 31.29 us | 30.64 us | 31.70 us | `1.444775e6` |
+| `hydrate_curve_2ph_newton_srk` | 75.70 us | 73.93 us | 84.94 us | `5.294676e5` |
+| `solid_three_phase_line_co2_n2` | 400.99 us | 392.53 us | 419.98 us | `4.315541e5` |
+| `vls_tp_flash_binary_sv` | 40.18 us | 38.86 us | 41.80 us | `1.873007e3` |
+| `vls_tp_flash_ternary_vls` | 103.40 us | 98.01 us | 120.73 us | `2.779310e2` |
 
-Compared against the prior head (`919ca8ee`, where redundant stability checks and
+Compared against the prior heads (`919ca8ee`, where redundant stability checks and
 convex fallback drove `vls_tp_flash_binary_sv` to `431.59 us` under `cargo bench`
 and `416–422 us` in standalone serialized release probes vs `46–53 us` at
-`edce6574`), reusing `two_phase_tp_flash` stability evidence recovers
-`vls_tp_flash_binary_sv` to `40.03 us` (~10.8x faster than `919ca8ee` under
-`cargo bench`, and `47.73 us` median / `46.32–53.32 us` range in standalone
+`edce6574`, and `851e08fa`, where feed-coupled ternary `V+L+S` ran in `395.68 us`),
+reusing `two_phase_tp_flash` stability evidence preserves `vls_tp_flash_binary_sv`
+at `40.18 us` (`40.87 us` median / `39.66–43.34 us` range in standalone
 un-LTO'd serialized release runs with identical checksum `1.873007e3` and
-`[Vapor, Solid]` phase identities), while `vls_tp_flash_ternary_vls` stays at
-`395.68 us` (`462.88 us` standalone; `CO2/C1/H2O` `208 K / 3 MPa` certified
-`V+L+S` runs in `346.25 us` standalone, checksum `1.457619e2`) with full
-common-tangent stability certification enabled.
+`[Vapor, Solid]` phase identities), while the feed-independent 4x4 ternary
+coexistence solver brings `vls_tp_flash_ternary_vls` down to `103.40 us`
+(`100.37 us` standalone, checksum `2.779310e2`, ~3.8x faster than `851e08fa` and
+~3.5x faster than `919ca8ee`'s uncertified `360.58 us`) with full common-tangent
+stability certification enabled. Across all four `PR CO2/C1/H2O` `208 K / 3 MPa`
+feeds (`[0.5, 0.25, 0.25]`, `[0.75, 0.125, 0.125]`, `[0.75, 0.10, 0.15]`,
+`[0.92, 0.056, 0.024]`), standalone certified `V+L+S` averages `688.41 us` median
+(`660.84–776.44 us`, checksum `1.414983e2`).

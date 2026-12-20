@@ -678,21 +678,37 @@ impl<M: FluidSolidModel> SolidEos<M> {
             .collect();
 
         if present_solids.is_empty() {
+            let (q_phases, q_betas, q_comps, q_resid) = match self.qualify_or_recover_fluid_only(
+                temperature,
+                pressure,
+                &feed,
+                &fluid_phases,
+                &fluid_betas,
+                &fluid_comps,
+                fluid_flash.fugacity_residual,
+            ) {
+                Ok((phases, betas, comps, resid)) => (phases, betas, comps, resid),
+                Err(_) => {
+                    return Err(Error::NotConverged(
+                        "fluid-only equilibrium candidate failed common-tangent stability certification",
+                    ));
+                }
+            };
             return Ok(build_vls_result(
                 temperature,
                 pressure,
                 feed,
-                fluid_phases
+                q_phases
                     .into_iter()
-                    .zip(fluid_betas)
-                    .zip(fluid_comps)
+                    .zip(q_betas)
+                    .zip(q_comps)
                     .map(|((phase, fraction), composition)| PhaseComposition {
                         phase,
                         fraction,
                         composition,
                     })
                     .collect(),
-                fluid_flash.fugacity_residual,
+                q_resid,
             ));
         }
 
@@ -746,58 +762,250 @@ impl<M: FluidSolidModel> SolidEos<M> {
 
         // Evaluate inverse fugacities of the equilibrium fluid assemblage once to test
         // every registered solid present in the feed.
+        let forming_solids = self.detect_forming_solids(
+            temperature,
+            pressure,
+            &feed,
+            &present_solids,
+            &fluid_phases,
+            &fluid_betas,
+            &fluid_comps,
+        )?;
+
+        if forming_solids.is_empty() {
+            // Qualify the fluid-only tangent BEFORE returning fluid-only or using it
+            // to rule out solid formation.
+            match self.qualify_fluid_only_flash(
+                temperature,
+                pressure,
+                &feed,
+                &fluid_phases,
+                &fluid_comps,
+            ) {
+                Ok(()) => {
+                    return Ok(build_vls_result(
+                        temperature,
+                        pressure,
+                        feed,
+                        fluid_phases
+                            .into_iter()
+                            .zip(fluid_betas)
+                            .zip(fluid_comps)
+                            .map(|((phase, fraction), composition)| PhaseComposition {
+                                phase,
+                                fraction,
+                                composition,
+                            })
+                            .collect(),
+                        fluid_flash.fugacity_residual,
+                    ));
+                }
+                Err(trial_opt) => {
+                    // The initial fluid split failed common-tangent stability: try to
+                    // recover a certified competing fluid split first, and NEVER trust
+                    // the uncertified fluid split to rule out registered solids.
+                    let mut effective_flash = fluid_flash;
+                    if let Some(ref trial) = trial_opt
+                        && let Some((alt_phases, alt_betas, alt_comps, alt_resid, alt_flash)) = self
+                            .recover_certified_fluid_flash(
+                                temperature,
+                                pressure,
+                                &feed,
+                                &fluid_phases,
+                                &fluid_comps,
+                                trial,
+                            )
+                    {
+                        let alt_forming = self.detect_forming_solids(
+                            temperature,
+                            pressure,
+                            &feed,
+                            &present_solids,
+                            &alt_phases,
+                            &alt_betas,
+                            &alt_comps,
+                        )?;
+                        if alt_forming.is_empty() {
+                            return Ok(build_vls_result(
+                                temperature,
+                                pressure,
+                                feed,
+                                alt_phases
+                                    .into_iter()
+                                    .zip(alt_betas)
+                                    .zip(alt_comps)
+                                    .map(|((phase, fraction), composition)| PhaseComposition {
+                                        phase,
+                                        fraction,
+                                        composition,
+                                    })
+                                    .collect(),
+                                alt_resid,
+                            ));
+                        }
+                        effective_flash = alt_flash;
+                    }
+
+                    // Test all registered solids present in the feed without relying on
+                    // the rejected fluid tangent.
+                    let mut all_candidates = Vec::with_capacity(present_solids.len());
+                    for &is in &present_solids {
+                        let sf = self.solid_gibbs_fugacity(temperature, pressure, is)?;
+                        all_candidates.push((is, sf.ln_fugacity));
+                    }
+                    return self.solve_solid_candidates(
+                        temperature,
+                        pressure,
+                        feed,
+                        all_candidates,
+                        &effective_flash,
+                        trial_opt.as_ref(),
+                    );
+                }
+            }
+        }
+
+        // At least one registered solid is thermodynamically favored against `fluid_flash`.
+        // If a single-solid candidate passes full common-tangent stability and no other
+        // registered solid forms, convexity guarantees global optimality immediately.
+        match self.solve_solid_candidates(
+            temperature,
+            pressure,
+            feed.clone(),
+            forming_solids.clone(),
+            &fluid_flash,
+            None,
+        ) {
+            Ok(res) => return Ok(res),
+            Err(Error::Unsupported(msg)) => return Err(Error::Unsupported(msg)),
+            Err(_) => {}
+        }
+
+        // Solid solves on the initially flagged solids did not close: check whether
+        // `fluid_flash` itself was metastable and a certified competing fluid split or
+        // another registered solid closes the equilibrium.
+        if let Err(trial_opt) =
+            self.qualify_fluid_only_flash(temperature, pressure, &feed, &fluid_phases, &fluid_comps)
+        {
+            let mut effective_flash = fluid_flash;
+            if let Some(ref trial) = trial_opt
+                && let Some((alt_phases, alt_betas, alt_comps, alt_resid, alt_flash)) = self
+                    .recover_certified_fluid_flash(
+                        temperature,
+                        pressure,
+                        &feed,
+                        &fluid_phases,
+                        &fluid_comps,
+                        trial,
+                    )
+            {
+                let alt_forming = self.detect_forming_solids(
+                    temperature,
+                    pressure,
+                    &feed,
+                    &present_solids,
+                    &alt_phases,
+                    &alt_betas,
+                    &alt_comps,
+                )?;
+                if alt_forming.is_empty() {
+                    return Ok(build_vls_result(
+                        temperature,
+                        pressure,
+                        feed,
+                        alt_phases
+                            .into_iter()
+                            .zip(alt_betas)
+                            .zip(alt_comps)
+                            .map(|((phase, fraction), composition)| PhaseComposition {
+                                phase,
+                                fraction,
+                                composition,
+                            })
+                            .collect(),
+                        alt_resid,
+                    ));
+                }
+                effective_flash = alt_flash;
+            }
+            let mut all_candidates = Vec::with_capacity(present_solids.len());
+            for &is in &present_solids {
+                let sf = self.solid_gibbs_fugacity(temperature, pressure, is)?;
+                all_candidates.push((is, sf.ln_fugacity));
+            }
+            return self.solve_solid_candidates(
+                temperature,
+                pressure,
+                feed,
+                all_candidates,
+                &effective_flash,
+                trial_opt.as_ref(),
+            );
+        }
+
+        Err(Error::NotConverged(
+            "VLS equilibrium did not converge to a stable phase assemblage",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detect_forming_solids(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        feed: &[f64],
+        present_solids: &[usize],
+        fluid_phases: &[VlsPhase],
+        fluid_betas: &[f64],
+        fluid_comps: &[Vec<f64>],
+    ) -> Result<Vec<(usize, f64)>> {
         let mut inv_fugacities = Vec::with_capacity(fluid_phases.len());
-        for (phase, comp) in fluid_phases.iter().zip(&fluid_comps) {
+        for (phase, comp) in fluid_phases.iter().zip(fluid_comps) {
             let fluid_phase = phase.to_fluid_phase().expect("fluid phase");
             let fug = self
                 .fluid()
                 .tp_fugacity(temperature, pressure, comp, fluid_phase, false)?;
             inv_fugacities.push(fug.ln_phi.iter().map(|&lp| (-lp).exp()).collect());
         }
-
-        let mut forming_solids = Vec::new();
-        for &is in &present_solids {
+        let mut forming = Vec::new();
+        for &is in present_solids {
             let (beta_s_est, ln_fugs) = self.solid_forming(
                 temperature,
                 pressure,
                 is,
-                &feed,
-                &fluid_betas,
+                feed,
+                fluid_betas,
                 &inv_fugacities,
             )?;
             if beta_s_est > 0.0 {
-                forming_solids.push((is, ln_fugs));
+                forming.push((is, ln_fugs));
             }
         }
+        Ok(forming)
+    }
 
-        if forming_solids.is_empty() {
-            return Ok(build_vls_result(
-                temperature,
-                pressure,
-                feed,
-                fluid_phases
-                    .into_iter()
-                    .zip(fluid_betas)
-                    .zip(fluid_comps)
-                    .map(|((phase, fraction), composition)| PhaseComposition {
-                        phase,
-                        fraction,
-                        composition,
-                    })
-                    .collect(),
-                fluid_flash.fugacity_residual,
-            ));
-        }
-
-        // Solve single-solid equilibrium for each forming registered solid, verifying
-        // both fluid stability and stability against all other registered solids.
-        let mut best_stable: Option<(f64, Vec<PhaseComposition>, f64)> = None;
+    fn solve_solid_candidates(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        feed: Vec<f64>,
+        solid_candidates: Vec<(usize, f64)>,
+        fluid_flash: &crate::flash::FlashResult,
+        extra_trial: Option<&DestabilizingTrial>,
+    ) -> Result<VlsFlashResult> {
+        let mut best_stable: Option<VlsCandidate> = None;
         let mut multi_solid_required = false;
 
-        for (is, ln_fugs) in forming_solids {
-            if let Ok((g_cand, phases_cand, resid_cand)) =
-                self.solve_single_solid_vls(temperature, pressure, &feed, is, ln_fugs, &fluid_flash)
-            {
+        for (is, ln_fugs) in solid_candidates {
+            if let Ok((g_cand, phases_cand, resid_cand)) = self.solve_single_solid_vls(
+                temperature,
+                pressure,
+                &feed,
+                is,
+                ln_fugs,
+                fluid_flash,
+                extra_trial,
+            ) {
                 if self.other_registered_solid_forming(
                     temperature,
                     pressure,
@@ -830,6 +1038,412 @@ impl<M: FluidSolidModel> SolidEos<M> {
         Err(Error::NotConverged(
             "VLS equilibrium did not converge to a stable phase assemblage",
         ))
+    }
+
+    /// Qualify a fluid-only candidate's tangent plane against competing fluid roots
+    /// and (for 3+ active components) simplex vertex/midpoint/Wilson-K stationary
+    /// point trials.
+    fn qualify_fluid_only_flash(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        feed: &[f64],
+        fluid_phases: &[VlsPhase],
+        fluid_comps: &[Vec<f64>],
+    ) -> std::result::Result<(), Option<DestabilizingTrial>> {
+        let nc = feed.len();
+        let active_count = feed.iter().filter(|&&v| v > 0.0).count();
+        if active_count <= 1 {
+            return Ok(());
+        }
+        if fluid_phases.len() == 2 && fluid_comps.len() == 2 {
+            let y = &fluid_comps[0];
+            let x = &fluid_comps[1];
+            let Ok(fv) = self
+                .fluid()
+                .tp_fugacity(temperature, pressure, y, Phase::Vapor, false)
+            else {
+                return Err(None);
+            };
+            let Ok(fl) = self
+                .fluid()
+                .tp_fugacity(temperature, pressure, x, Phase::Liquid, false)
+            else {
+                return Err(None);
+            };
+            let mut max_fug_resid = 0.0_f64;
+            let mut d_common = vec![0.0; nc];
+            for i in 0..nc {
+                if feed[i] > 0.0 {
+                    if !(y[i] > 0.0 && x[i] > 0.0) {
+                        return Err(None);
+                    }
+                    let lnf_v = fv.ln_phi[i] + y[i].ln();
+                    let lnf_l = fl.ln_phi[i] + x[i].ln();
+                    max_fug_resid = max_fug_resid.max((lnf_v - lnf_l).abs());
+                    d_common[i] = 0.5 * (lnf_v + lnf_l);
+                }
+            }
+            if !max_fug_resid.is_finite() || max_fug_resid > 1.0e-8 {
+                return Err(None);
+            }
+            if active_count >= 3 {
+                return self
+                    .certify_common_tangent_stability(
+                        temperature,
+                        pressure,
+                        feed,
+                        y,
+                        x,
+                        &d_common,
+                        true,
+                    )
+                    .map_err(|(w, ph, _)| Some((w, ph)));
+            }
+            // Binary 2-phase split: verify opposite cubic roots do not lower Gibbs energy.
+            const TPD_TOL: f64 = -1.0e-7;
+            for (comp, opp_phase) in [(y, Phase::Liquid), (x, Phase::Vapor)] {
+                if let Ok(f_opp) =
+                    self.fluid()
+                        .tp_fugacity(temperature, pressure, comp, opp_phase, false)
+                {
+                    let mut tpd = 0.0;
+                    for i in 0..nc {
+                        if feed[i] > 0.0 && comp[i] > 0.0 {
+                            tpd += comp[i] * (comp[i].ln() + f_opp.ln_phi[i] - d_common[i]);
+                        }
+                    }
+                    if tpd.is_finite() && tpd < TPD_TOL {
+                        return Err(Some((comp.clone(), opp_phase)));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Single-phase fluid candidate: for binary feeds, `two_phase_tp_flash` already
+        // verified 2-trial Wilson-K stability and minimum-Gibbs volume. For 3+ active
+        // components, also check competing simplex/Wilson trials against `d_single`.
+        if active_count >= 3
+            && let (Some(ph), Some(comp)) = (fluid_phases.first(), fluid_comps.first())
+            && let Some(fp) = ph.to_fluid_phase()
+        {
+            let Ok(fug) = self
+                .fluid()
+                .tp_fugacity(temperature, pressure, comp, fp, false)
+            else {
+                return Err(None);
+            };
+            let d_single: Vec<f64> = (0..nc)
+                .map(|i| {
+                    if feed[i] > 0.0 && comp[i] > 0.0 {
+                        fug.ln_phi[i] + comp[i].ln()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            return self
+                .certify_common_tangent_stability(
+                    temperature,
+                    pressure,
+                    feed,
+                    comp,
+                    comp,
+                    &d_single,
+                    false,
+                )
+                .map_err(|(w, trial_ph, _)| Some((w, trial_ph)));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn qualify_or_recover_fluid_only(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        feed: &[f64],
+        fluid_phases: &[VlsPhase],
+        fluid_betas: &[f64],
+        fluid_comps: &[Vec<f64>],
+        fugacity_residual: f64,
+    ) -> std::result::Result<(Vec<VlsPhase>, Vec<f64>, Vec<Vec<f64>>, f64), ()> {
+        match self.qualify_fluid_only_flash(temperature, pressure, feed, fluid_phases, fluid_comps)
+        {
+            Ok(()) => Ok((
+                fluid_phases.to_vec(),
+                fluid_betas.to_vec(),
+                fluid_comps.to_vec(),
+                fugacity_residual,
+            )),
+            Err(Some(trial)) => {
+                if let Some((alt_phases, alt_betas, alt_comps, alt_resid, _)) = self
+                    .recover_certified_fluid_flash(
+                        temperature,
+                        pressure,
+                        feed,
+                        fluid_phases,
+                        fluid_comps,
+                        &trial,
+                    )
+                {
+                    Ok((alt_phases, alt_betas, alt_comps, alt_resid))
+                } else {
+                    Err(())
+                }
+            }
+            Err(None) => Err(()),
+        }
+    }
+
+    /// Attempt to converge a certified 2-phase fluid-only split seeded from a
+    /// destabilizing trial composition when the initial fluid flash was metastable.
+    #[allow(clippy::type_complexity)]
+    fn recover_certified_fluid_flash(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        feed: &[f64],
+        fluid_phases: &[VlsPhase],
+        fluid_comps: &[Vec<f64>],
+        initial_trial: &DestabilizingTrial,
+    ) -> Option<(
+        Vec<VlsPhase>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+        f64,
+        crate::flash::FlashResult,
+    )> {
+        let mut queue: Vec<(Vec<f64>, Vec<f64>, usize)> = Vec::new();
+        let (w0, ph0) = initial_trial;
+        if fluid_phases.len() == 2 && fluid_comps.len() == 2 {
+            if *ph0 == Phase::Vapor {
+                queue.push((w0.clone(), fluid_comps[1].clone(), 0));
+                queue.push((w0.clone(), fluid_comps[0].clone(), 0));
+            } else {
+                queue.push((fluid_comps[0].clone(), w0.clone(), 0));
+                queue.push((fluid_comps[1].clone(), w0.clone(), 0));
+            }
+        } else if *ph0 == Phase::Vapor {
+            queue.push((w0.clone(), feed.to_vec(), 0));
+        } else {
+            queue.push((feed.to_vec(), w0.clone(), 0));
+        }
+
+        let mut seen: Vec<(f64, f64, f64)> = Vec::new();
+        while let Some((y_init, x_init, depth)) = queue.pop() {
+            let Ok((beta_v, y, x, resid, v_v, v_l)) =
+                self.solve_two_phase_fluid_newton(temperature, pressure, feed, &y_init, &x_init)
+            else {
+                continue;
+            };
+            let sig = (beta_v, y[0], x[0]);
+            if seen.iter().any(|&(b, yi, xi)| {
+                (b - sig.0).abs() < 1.0e-7
+                    && (yi - sig.1).abs() < 1.0e-7
+                    && (xi - sig.2).abs() < 1.0e-7
+            }) {
+                continue;
+            }
+            seen.push(sig);
+            let phases = vec![VlsPhase::Vapor, VlsPhase::Liquid];
+            let betas = vec![beta_v, 1.0 - beta_v];
+            let comps = vec![y.clone(), x.clone()];
+            match self.qualify_fluid_only_flash(temperature, pressure, feed, &phases, &comps) {
+                Ok(()) => {
+                    let flash = crate::flash::FlashResult {
+                        temperature,
+                        pressure,
+                        feed: feed.to_vec(),
+                        phase: FlashPhase::TwoPhase,
+                        vapor_fraction: beta_v,
+                        liquid_fraction: 1.0 - beta_v,
+                        vapor: y,
+                        liquid: x,
+                        vapor_volume: Some(v_v),
+                        liquid_volume: Some(v_l),
+                        iterations: 0,
+                        fugacity_residual: resid,
+                    };
+                    return Some((phases, betas, comps, resid, flash));
+                }
+                Err(Some((w_next, ph_next))) if depth < 2 => {
+                    if ph_next == Phase::Vapor {
+                        queue.push((w_next.clone(), x, depth + 1));
+                        queue.push((w_next, y, depth + 1));
+                    } else {
+                        queue.push((y, w_next.clone(), depth + 1));
+                        queue.push((x, w_next, depth + 1));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Coupled analytical Newton solver for a 2-phase fluid split `(Vapor, Liquid)`
+    /// seeded from `(y_init, x_init)`.
+    #[allow(clippy::type_complexity)]
+    fn solve_two_phase_fluid_newton(
+        &self,
+        t: f64,
+        p: f64,
+        z: &[f64],
+        y_init: &[f64],
+        x_init: &[f64],
+    ) -> Result<(f64, Vec<f64>, Vec<f64>, f64, f64, f64)> {
+        let nc = z.len();
+        let active: Vec<usize> = (0..nc).filter(|&i| z[i] > 0.0).collect();
+        let m = active.len();
+        if m < 2 {
+            return Err(Error::NotConverged(
+                "2-phase fluid split requires at least 2 active components",
+            ));
+        }
+        let dim = m + 1; // ln K_a (m), beta_v
+        let mut u = vec![0.0; dim];
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (idx, &a) in active.iter().enumerate() {
+            let k_a = (y_init[a].max(1.0e-20) / x_init[a].max(1.0e-20)).clamp(1.0e-12, 1.0e12);
+            u[idx] = k_a.ln();
+            let d = y_init[a] - x_init[a];
+            num += (z[a] - x_init[a]) * d;
+            den += d * d;
+        }
+        let beta_est = if den > 1.0e-14 { num / den } else { 0.5 };
+        u[m] = beta_est.clamp(0.05, 0.95);
+
+        for _ in 0..50 {
+            let beta = u[m];
+            if beta <= 0.0 || beta >= 1.0 {
+                return Err(Error::NotConverged("2-phase fluid split exited (0, 1)"));
+            }
+            let mut x = vec![0.0; nc];
+            let mut y = vec![0.0; nc];
+            for (idx, &a) in active.iter().enumerate() {
+                let ka = u[idx].exp();
+                let denom = 1.0 - beta + beta * ka;
+                x[a] = z[a] / denom;
+                y[a] = ka * x[a];
+            }
+            let fl = self.fluid().tp_fugacity(t, p, &x, Phase::Liquid, true)?;
+            let fv = self.fluid().tp_fugacity(t, p, &y, Phase::Vapor, true)?;
+
+            let mut res = vec![0.0; dim];
+            for (idx, &a) in active.iter().enumerate() {
+                res[idx] = u[idx] + fv.ln_phi[a] - fl.ln_phi[a];
+            }
+            res[m] = active.iter().map(|&a| y[a] - x[a]).sum();
+            let norm = res.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if norm < 1.0e-10 {
+                let max_dx = active
+                    .iter()
+                    .map(|&a| (y[a] - x[a]).abs())
+                    .fold(0.0_f64, f64::max);
+                if max_dx < 1.0e-7
+                    && (fv.volume - fl.volume).abs() < 1.0e-6 * fl.volume.max(1.0e-12)
+                {
+                    return Err(Error::NotConverged(
+                        "2-phase fluid split collapsed to trivial",
+                    ));
+                }
+                return Ok((beta, y, x, norm, fv.volume, fl.volume));
+            }
+
+            let dnl = fl.dln_phi_dn.as_ref().unwrap();
+            let dnv = fv.dln_phi_dn.as_ref().unwrap();
+            let mut jac = vec![0.0; dim * dim];
+            for (col, &b) in active.iter().enumerate() {
+                let factor = x[b] * y[b] / z[b];
+                let dxb = -beta * factor;
+                let dyb = (1.0 - beta) * factor;
+                for (row, &a) in active.iter().enumerate() {
+                    let mut val = dnv[a * nc + b] * dyb - dnl[a * nc + b] * dxb;
+                    if row == col {
+                        val += 1.0;
+                    }
+                    jac[row * dim + col] = val;
+                }
+                jac[m * dim + col] = factor;
+            }
+            let mut dx_db = vec![0.0; nc];
+            let mut dy_db = vec![0.0; nc];
+            for &a in &active {
+                let c = -(y[a] - x[a]) / z[a];
+                dx_db[a] = x[a] * c;
+                dy_db[a] = y[a] * c;
+            }
+            for (row, &a) in active.iter().enumerate() {
+                let mut val = 0.0;
+                for &b in &active {
+                    val += dnv[a * nc + b] * dy_db[b] - dnl[a * nc + b] * dx_db[b];
+                }
+                jac[row * dim + m] = val;
+            }
+            jac[m * dim + m] = active.iter().map(|&a| dy_db[a] - dx_db[a]).sum();
+
+            let mut step: Vec<f64> = res.iter().map(|v| -v).collect();
+            solve_linear_in_place(&mut jac, &mut step)?;
+
+            let mut alpha: f64 = 1.0;
+            for &s in &step[..m] {
+                if s.abs() > 2.0 {
+                    alpha = alpha.min(2.0 / s.abs());
+                }
+            }
+            if step[m] < 0.0 && u[m] + alpha * step[m] <= 0.0 {
+                alpha = alpha.min(0.8 * u[m] / (-step[m]));
+            } else if step[m] > 0.0 && u[m] + alpha * step[m] >= 1.0 {
+                alpha = alpha.min(0.8 * (1.0 - u[m]) / step[m]);
+            }
+
+            let mut accepted = false;
+            for _ in 0..16 {
+                let b_new = u[m] + alpha * step[m];
+                if b_new > 1.0e-10 && b_new < 1.0 - 1.0e-10 {
+                    let mut u_try = u.clone();
+                    for k in 0..dim {
+                        u_try[k] += alpha * step[k];
+                    }
+                    let mut x_try = vec![0.0; nc];
+                    let mut y_try = vec![0.0; nc];
+                    for (idx, &a) in active.iter().enumerate() {
+                        let ka = u_try[idx].exp();
+                        let denom = 1.0 - b_new + b_new * ka;
+                        x_try[a] = z[a] / denom;
+                        y_try[a] = ka * x_try[a];
+                    }
+                    if let (Ok(fl_t), Ok(fv_t)) = (
+                        self.fluid().tp_fugacity(t, p, &x_try, Phase::Liquid, false),
+                        self.fluid().tp_fugacity(t, p, &y_try, Phase::Vapor, false),
+                    ) {
+                        let mut r_try = active
+                            .iter()
+                            .map(|&a| y_try[a] - x_try[a])
+                            .sum::<f64>()
+                            .abs();
+                        for (idx, &a) in active.iter().enumerate() {
+                            r_try = r_try.max((u_try[idx] + fv_t.ln_phi[a] - fl_t.ln_phi[a]).abs());
+                        }
+                        if r_try.is_finite() && (r_try < norm || alpha < 1.0e-3) {
+                            u = u_try;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                return Err(Error::NotConverged(
+                    "2-phase fluid Newton line search failed",
+                ));
+            }
+        }
+        Err(Error::NotConverged("2-phase fluid Newton did not converge"))
     }
 
     #[allow(clippy::type_complexity)]
@@ -907,6 +1521,7 @@ impl<M: FluidSolidModel> SolidEos<M> {
 
     /// Solve single-solid equilibrium for solid component `is`, returning ONLY a
     /// stability-verified candidate `(g_dimless, phases, fugacity_residual)`.
+    #[allow(clippy::too_many_arguments)]
     fn solve_single_solid_vls(
         &self,
         temperature: f64,
@@ -915,9 +1530,10 @@ impl<M: FluidSolidModel> SolidEos<M> {
         is: usize,
         ln_fugs: f64,
         fluid_flash: &crate::flash::FlashResult,
+        extra_trial: Option<&DestabilizingTrial>,
     ) -> Result<(f64, Vec<PhaseComposition>, f64)> {
         let nc = feed.len();
-        let active_count = feed.iter().filter(|&&v| v > 1.0e-15).count();
+        let active_count = feed.iter().filter(|&&v| v > 0.0).count();
         let q_non_s: f64 = feed
             .iter()
             .enumerate()
@@ -1052,10 +1668,10 @@ impl<M: FluidSolidModel> SolidEos<M> {
                 ));
         }
 
-        // 2. For 3+ active components, attempt certified 3-phase V+L+S Newton from all
-        // collected two-phase residual seeds (plus the initial fluid split if present),
-        // skipping redundant common-tangent certifications when multiple seeds converge
-        // to the same 3-phase root.
+        // 2. For 3 active components, solve the feed-independent 4x4 ternary V+L+S
+        // chemical equilibrium system with exact 2x2 lever-rule verification and full
+        // common-tangent certification (falling back to feed-coupled Newton if needed).
+        // For 4+ active components, use the feed-coupled 3-phase Newton solver.
         if active_count >= 3 {
             if fluid_flash.phase == FlashPhase::TwoPhase {
                 vls_seeds.push((
@@ -1065,24 +1681,77 @@ impl<M: FluidSolidModel> SolidEos<M> {
                     fluid_flash.liquid.clone(),
                 ));
             }
-            let mut seen_3ph: Vec<(f64, f64, f64)> = Vec::new();
-            for (bs_init, bv_init, y_init, x_init) in vls_seeds {
-                if let Ok(cand) = self.solve_and_certify_three_phase_vls(
+            if let Some((w_trial, ph_trial)) = extra_trial {
+                if fluid_flash.phase == FlashPhase::TwoPhase {
+                    if *ph_trial == Phase::Vapor {
+                        vls_seeds.push((
+                            0.25 * feed[is],
+                            0.5,
+                            w_trial.clone(),
+                            fluid_flash.liquid.clone(),
+                        ));
+                        vls_seeds.push((
+                            0.25 * feed[is],
+                            0.5,
+                            w_trial.clone(),
+                            fluid_flash.vapor.clone(),
+                        ));
+                    } else {
+                        vls_seeds.push((
+                            0.25 * feed[is],
+                            0.5,
+                            fluid_flash.vapor.clone(),
+                            w_trial.clone(),
+                        ));
+                        vls_seeds.push((
+                            0.25 * feed[is],
+                            0.5,
+                            fluid_flash.liquid.clone(),
+                            w_trial.clone(),
+                        ));
+                    }
+                } else if *ph_trial == Phase::Vapor {
+                    vls_seeds.push((0.25 * feed[is], 0.5, w_trial.clone(), feed.to_vec()));
+                } else {
+                    vls_seeds.push((0.25 * feed[is], 0.5, feed.to_vec(), w_trial.clone()));
+                }
+            }
+            if active_count == 3 {
+                let pair_seeds: Vec<(Vec<f64>, Vec<f64>)> = vls_seeds
+                    .iter()
+                    .map(|(_, _, y, x)| (y.clone(), x.clone()))
+                    .collect();
+                if let Ok(cand) = self.solve_and_certify_ternary_vls(
                     temperature,
                     pressure,
                     feed,
                     is,
                     ln_fugs,
-                    bs_init,
-                    bv_init,
-                    &y_init,
-                    &x_init,
-                    &mut seen_3ph,
+                    &pair_seeds,
                 ) {
                     stable_candidates.push(cand);
-                    // Common-tangent certification proves global Gibbs optimality for
-                    // this single-solid assemblage; no further 3-phase seeds needed.
-                    break;
+                }
+            }
+            if stable_candidates.is_empty() {
+                let mut seen_3ph: Vec<(f64, f64, f64)> = Vec::new();
+                for (bs_init, bv_init, y_init, x_init) in vls_seeds {
+                    if let Ok(cand) = self.solve_and_certify_three_phase_vls(
+                        temperature,
+                        pressure,
+                        feed,
+                        is,
+                        ln_fugs,
+                        bs_init,
+                        bv_init,
+                        &y_init,
+                        &x_init,
+                        &mut seen_3ph,
+                    ) {
+                        stable_candidates.push(cand);
+                        // Common-tangent certification proves global Gibbs optimality for
+                        // this single-solid assemblage; no further 3-phase seeds needed.
+                        break;
+                    }
                 }
             }
         }
@@ -1117,7 +1786,7 @@ impl<M: FluidSolidModel> SolidEos<M> {
         ln_fugs: f64,
     ) -> Result<(f64, Vec<PhaseComposition>, f64)> {
         let nc = feed.len();
-        let active_count = feed.iter().filter(|&&v| v > 1.0e-15).count();
+        let active_count = feed.iter().filter(|&&v| v > 0.0).count();
         let eval_eq_fluid =
             |u: f64| -> Result<(f64, f64, f64, crate::flash::FlashResult, Vec<f64>)> {
                 let (beta_sol, beta_f, z_star) = residual_fluid_from_u(feed, is, q_non_s, u)?;
@@ -1430,6 +2099,391 @@ impl<M: FluidSolidModel> SolidEos<M> {
                 },
             ],
             cand.fugacity_residual,
+        ))
+    }
+
+    /// Feed-independent ternary 3-phase V+L+S coexistence solver with exact 2x2
+    /// lever-rule verification and full common-tangent certification.
+    ///
+    /// By the Gibbs phase rule, a ternary mixture (`3` active components) in
+    /// 3-phase `V + L + S` equilibrium at fixed `(T, P)` has zero intensive degrees
+    /// of freedom: the coexisting fluid pair `(y, x)` depends only on `(T, P)` and
+    /// the solid species `is`. Solving the 4x4 chemical-equilibrium system directly
+    /// in unconstrained log-ratio coordinates avoids feed-coupled simplex exits and
+    /// recovers the same stable coexistence triangle across nearby feeds.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_and_certify_ternary_vls(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        feed: &[f64],
+        is: usize,
+        ln_fugs: f64,
+        initial_pairs: &[(Vec<f64>, Vec<f64>)],
+    ) -> Result<VlsCandidate> {
+        let nc = feed.len();
+        let others: Vec<usize> = (0..nc).filter(|&i| i != is && feed[i] > 0.0).collect();
+        if others.len() != 2 || feed[is] <= 0.0 {
+            return Err(Error::NotConverged(
+                "feed-independent ternary VLS solver requires exactly 3 active components",
+            ));
+        }
+        let j1 = others[0];
+        let j2 = others[1];
+        let active = [is, j1, j2];
+
+        let mut seen_pairs: Vec<[f64; 4]> = Vec::new();
+
+        // Try feed-derived seeds first (fast path when the residual flash already
+        // sits near the true tie-triangle); if none yield a certified feasible
+        // tie-triangle, try systematic feed-independent coexistence seeds.
+        let build_fallback_seeds = || -> Vec<(Vec<f64>, Vec<f64>)> {
+            let make_comp = |w_is: f64, w_j1: f64, w_j2: f64| -> Vec<f64> {
+                let mut v = vec![0.0; nc];
+                v[is] = w_is;
+                v[j1] = w_j1;
+                v[j2] = w_j2;
+                v
+            };
+            let mut seeds = vec![
+                // Non-solid immiscible vapor/liquid pairs (e.g. C1-rich vapor + H2O-rich liquid)
+                (make_comp(0.15, 0.84, 0.01), make_comp(0.01, 0.01, 0.98)),
+                (make_comp(0.15, 0.01, 0.84), make_comp(0.01, 0.98, 0.01)),
+                // Volatile-rich vapor + solid-component-rich liquid (e.g. CO2/C1/N2)
+                (make_comp(0.25, 0.70, 0.05), make_comp(0.80, 0.15, 0.05)),
+                (make_comp(0.25, 0.05, 0.70), make_comp(0.80, 0.05, 0.15)),
+            ];
+            let mut wilson_k = [1.0_f64; 3];
+            for (k, &a) in active.iter().enumerate() {
+                let (tc, pc, acf) = self.fluid().component_critical(a);
+                let kv = (pc / pressure) * (5.373 * (1.0 + acf) * (1.0 - tc / temperature)).exp();
+                wilson_k[k] = if kv.is_finite() {
+                    kv.clamp(1.0e-12, 1.0e12)
+                } else {
+                    1.0
+                };
+            }
+            for base in [[1.0 / 3.0; 3], [feed[is], feed[j1], feed[j2]]] {
+                let mut yw = [0.0; 3];
+                let mut xw = [0.0; 3];
+                let mut sy = 0.0;
+                let mut sx = 0.0;
+                for k in 0..3 {
+                    yw[k] = base[k] * wilson_k[k];
+                    xw[k] = base[k] / wilson_k[k];
+                    sy += yw[k];
+                    sx += xw[k];
+                }
+                if sy.is_finite() && sy > 0.0 && sx.is_finite() && sx > 0.0 {
+                    seeds.push((
+                        make_comp(yw[0] / sy, yw[1] / sy, yw[2] / sy),
+                        make_comp(xw[0] / sx, xw[1] / sx, xw[2] / sx),
+                    ));
+                }
+            }
+            seeds
+        };
+
+        let mut run_batch = |batch: Vec<(Vec<f64>, Vec<f64>)>| -> Option<VlsCandidate> {
+            let mut queue: Vec<(Vec<f64>, Vec<f64>, usize)> =
+                batch.into_iter().rev().map(|(y, x)| (y, x, 0)).collect();
+            while let Some((y0, x0, depth)) = queue.pop() {
+                let Ok((y, x, _resid)) = self.solve_ternary_coexistence_pair(
+                    temperature,
+                    pressure,
+                    active,
+                    nc,
+                    ln_fugs,
+                    &y0,
+                    &x0,
+                ) else {
+                    continue;
+                };
+                let sig = [y[is], y[j1], x[is], x[j1]];
+                if seen_pairs.iter().any(|p| {
+                    (p[0] - sig[0]).abs() < 1.0e-6
+                        && (p[1] - sig[1]).abs() < 1.0e-6
+                        && (p[2] - sig[2]).abs() < 1.0e-6
+                        && (p[3] - sig[3]).abs() < 1.0e-6
+                }) {
+                    continue;
+                }
+                seen_pairs.push(sig);
+
+                let Ok(fv) =
+                    self.fluid()
+                        .tp_fugacity(temperature, pressure, &y, Phase::Vapor, false)
+                else {
+                    continue;
+                };
+                let Ok(fl) =
+                    self.fluid()
+                        .tp_fugacity(temperature, pressure, &x, Phase::Liquid, false)
+                else {
+                    continue;
+                };
+                let mut max_fug_resid = 0.0_f64;
+                let mut d_common = vec![0.0; nc];
+                for &a in &active {
+                    let lnf_v = fv.ln_phi[a] + y[a].ln();
+                    let lnf_l = fl.ln_phi[a] + x[a].ln();
+                    max_fug_resid = max_fug_resid.max((lnf_v - lnf_l).abs());
+                    d_common[a] = 0.5 * (lnf_v + lnf_l);
+                }
+                max_fug_resid = max_fug_resid
+                    .max((fl.ln_phi[is] + x[is].ln() - ln_fugs).abs())
+                    .max((fv.ln_phi[is] + y[is].ln() - ln_fugs).abs());
+                if !max_fug_resid.is_finite() || max_fug_resid > 1.0e-8 {
+                    continue;
+                }
+
+                // Always certify the coexistence pair's common tangent BEFORE filtering
+                // by lever rule so a metastable pair's destabilizing trial still guides
+                // the search to the globally stable tie-triangle even when `feed` lies
+                // outside the metastable triangle.
+                match self.certify_common_tangent_stability(
+                    temperature,
+                    pressure,
+                    feed,
+                    &y,
+                    &x,
+                    &d_common,
+                    true,
+                ) {
+                    Ok(()) => {
+                        if let Some((beta_v, beta_l, beta_s)) =
+                            ternary_lever_rule(feed, is, j1, j2, &y, &x)
+                        {
+                            let mut gv = 0.0;
+                            let mut gl = 0.0;
+                            for &a in &active {
+                                if y[a] > 0.0 {
+                                    gv += y[a] * (y[a].ln() + fv.ln_phi[a]);
+                                }
+                                if x[a] > 0.0 {
+                                    gl += x[a] * (x[a].ln() + fl.ln_phi[a]);
+                                }
+                            }
+                            let g_3ph = beta_v * gv + beta_l * gl + beta_s * ln_fugs;
+                            let mut z_sol = vec![0.0; nc];
+                            z_sol[is] = 1.0;
+                            return Some((
+                                g_3ph,
+                                vec![
+                                    PhaseComposition {
+                                        phase: VlsPhase::Vapor,
+                                        fraction: beta_v,
+                                        composition: y,
+                                    },
+                                    PhaseComposition {
+                                        phase: VlsPhase::Liquid,
+                                        fraction: beta_l,
+                                        composition: x,
+                                    },
+                                    PhaseComposition {
+                                        phase: VlsPhase::Solid,
+                                        fraction: beta_s,
+                                        composition: z_sol,
+                                    },
+                                ],
+                                max_fug_resid,
+                            ));
+                        }
+                    }
+                    Err((w_trial, trial_phase, _)) if depth < 2 => {
+                        if trial_phase == Phase::Vapor {
+                            queue.push((w_trial.clone(), x, depth + 1));
+                            queue.push((w_trial, y, depth + 1));
+                        } else {
+                            queue.push((y, w_trial.clone(), depth + 1));
+                            queue.push((x, w_trial, depth + 1));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            None
+        };
+
+        if !initial_pairs.is_empty()
+            && let Some(cand) = run_batch(initial_pairs.to_vec())
+        {
+            return Ok(cand);
+        }
+        if let Some(cand) = run_batch(build_fallback_seeds()) {
+            return Ok(cand);
+        }
+
+        Err(Error::NotConverged(
+            "feed-independent ternary VLS coexistence did not find a certified feasible triangle",
+        ))
+    }
+
+    /// Feed-independent 4x4 analytical Newton solver for ternary 3-phase `V + L + S`
+    /// coexistence compositions `(y, x)` at fixed `(T, P)` with pure solid `active[0]`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_ternary_coexistence_pair(
+        &self,
+        t: f64,
+        p: f64,
+        active: [usize; 3],
+        nc: usize,
+        ln_fugs: f64,
+        y_init: &[f64],
+        x_init: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+        let is = active[0];
+        let mut v = [
+            (y_init[active[1]].max(1.0e-26) / y_init[is].max(1.0e-26))
+                .ln()
+                .clamp(-60.0, 60.0),
+            (y_init[active[2]].max(1.0e-26) / y_init[is].max(1.0e-26))
+                .ln()
+                .clamp(-60.0, 60.0),
+            (x_init[active[1]].max(1.0e-26) / x_init[is].max(1.0e-26))
+                .ln()
+                .clamp(-60.0, 60.0),
+            (x_init[active[2]].max(1.0e-26) / x_init[is].max(1.0e-26))
+                .ln()
+                .clamp(-60.0, 60.0),
+        ];
+
+        let mut y = vec![0.0; nc];
+        let mut x = vec![0.0; nc];
+        for _ in 0..45 {
+            let (yw, ln_y) = softmax3(v[0], v[1]);
+            let (xw, ln_x) = softmax3(v[2], v[3]);
+            for k in 0..3 {
+                y[active[k]] = yw[k];
+                x[active[k]] = xw[k];
+            }
+            let fv = self.fluid().tp_fugacity(t, p, &y, Phase::Vapor, true)?;
+            let fl = self.fluid().tp_fugacity(t, p, &x, Phase::Liquid, true)?;
+
+            let mut res = [0.0; 4];
+            for k in 0..3 {
+                let a = active[k];
+                res[k] = (ln_y[k] + fv.ln_phi[a]) - (ln_x[k] + fl.ln_phi[a]);
+            }
+            res[3] = ln_x[0] + fl.ln_phi[is] - ln_fugs;
+
+            let norm = res.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
+            if norm < 1.0e-10 {
+                let max_dx = (0..3)
+                    .map(|k| (yw[k] - xw[k]).abs())
+                    .fold(0.0_f64, f64::max);
+                if max_dx < 1.0e-7
+                    && (fv.volume - fl.volume).abs() < 1.0e-6 * fl.volume.max(1.0e-12)
+                {
+                    return Err(Error::NotConverged(
+                        "ternary coexistence collapsed to identical fluid phases",
+                    ));
+                }
+                return Ok((y, x, norm));
+            }
+
+            let dnv = fv.dln_phi_dn.as_ref().unwrap();
+            let dnl = fl.dln_phi_dn.as_ref().unwrap();
+            let mut jac = [0.0_f64; 16];
+
+            // Columns 0, 1: vapor log-ratios eta_1 (b=1), eta_2 (b=2)
+            for col in 0..2 {
+                let b = col + 1;
+                let dy = [
+                    -yw[0] * yw[b],
+                    yw[1] * (if b == 1 { 1.0 } else { 0.0 } - yw[b]),
+                    yw[2] * (if b == 2 { 1.0 } else { 0.0 } - yw[b]),
+                ];
+                for row in 0..3 {
+                    let a = active[row];
+                    let dln_y = if row == b { 1.0 } else { 0.0 } - yw[b];
+                    let mut dphi = 0.0;
+                    for c in 0..3 {
+                        dphi += dnv[a * nc + active[c]] * dy[c];
+                    }
+                    jac[row * 4 + col] = dln_y + dphi;
+                }
+                jac[3 * 4 + col] = 0.0;
+            }
+            // Columns 2, 3: liquid log-ratios xi_1 (b=1), xi_2 (b=2)
+            for col in 0..2 {
+                let b = col + 1;
+                let dx = [
+                    -xw[0] * xw[b],
+                    xw[1] * (if b == 1 { 1.0 } else { 0.0 } - xw[b]),
+                    xw[2] * (if b == 2 { 1.0 } else { 0.0 } - xw[b]),
+                ];
+                for row in 0..3 {
+                    let a = active[row];
+                    let dln_x = if row == b { 1.0 } else { 0.0 } - xw[b];
+                    let mut dphi = 0.0;
+                    for c in 0..3 {
+                        dphi += dnl[a * nc + active[c]] * dx[c];
+                    }
+                    jac[row * 4 + 2 + col] = -(dln_x + dphi);
+                }
+                let mut dphi_s = 0.0;
+                for c in 0..3 {
+                    dphi_s += dnl[is * nc + active[c]] * dx[c];
+                }
+                jac[3 * 4 + 2 + col] = -xw[b] + dphi_s;
+            }
+
+            let mut step = [-res[0], -res[1], -res[2], -res[3]];
+            solve_linear_in_place(&mut jac, &mut step)?;
+
+            let mut alpha: f64 = 1.0;
+            for &s in &step {
+                if !s.is_finite() {
+                    return Err(Error::NotConverged("non-finite ternary coexistence step"));
+                }
+                if s.abs() > 3.0 {
+                    alpha = alpha.min(3.0 / s.abs());
+                }
+            }
+
+            let mut accepted = false;
+            let mut y_try = vec![0.0; nc];
+            let mut x_try = vec![0.0; nc];
+            for _ in 0..14 {
+                let v_try = [
+                    (v[0] + alpha * step[0]).clamp(-60.0, 60.0),
+                    (v[1] + alpha * step[1]).clamp(-60.0, 60.0),
+                    (v[2] + alpha * step[2]).clamp(-60.0, 60.0),
+                    (v[3] + alpha * step[3]).clamp(-60.0, 60.0),
+                ];
+                let (yw_t, ln_yt) = softmax3(v_try[0], v_try[1]);
+                let (xw_t, ln_xt) = softmax3(v_try[2], v_try[3]);
+                for k in 0..3 {
+                    y_try[active[k]] = yw_t[k];
+                    x_try[active[k]] = xw_t[k];
+                }
+                if let (Ok(fv_t), Ok(fl_t)) = (
+                    self.fluid().tp_fugacity(t, p, &y_try, Phase::Vapor, false),
+                    self.fluid().tp_fugacity(t, p, &x_try, Phase::Liquid, false),
+                ) {
+                    let mut r_try = (ln_xt[0] + fl_t.ln_phi[is] - ln_fugs).abs();
+                    for k in 0..3 {
+                        let a = active[k];
+                        r_try = r_try
+                            .max(((ln_yt[k] + fv_t.ln_phi[a]) - (ln_xt[k] + fl_t.ln_phi[a])).abs());
+                    }
+                    if r_try.is_finite() && (r_try < norm || alpha < 1.0e-3) {
+                        v = v_try;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                return Err(Error::NotConverged(
+                    "ternary coexistence Newton line search failed",
+                ));
+            }
+        }
+        Err(Error::NotConverged(
+            "ternary coexistence Newton solver did not converge",
         ))
     }
 
@@ -2235,6 +3289,50 @@ struct FluidSolidCandidate {
     fugacity_residual: f64,
     volume: f64,
     ln_phi: Vec<f64>,
+}
+
+fn softmax3(v1: f64, v2: f64) -> ([f64; 3], [f64; 3]) {
+    let u = [0.0, v1, v2];
+    let m = u[0].max(u[1]).max(u[2]);
+    let e = [(u[0] - m).exp(), (u[1] - m).exp(), (u[2] - m).exp()];
+    let s = e[0] + e[1] + e[2];
+    let lse = m + s.ln();
+    (
+        [e[0] / s, e[1] / s, e[2] / s],
+        [u[0] - lse, u[1] - lse, u[2] - lse],
+    )
+}
+
+/// Exact 2x2 lever-rule solve for ternary `V + L + S` phase fractions given
+/// feed `z`, pure solid species `is`, non-solid species `(j1, j2)`, and
+/// coexisting fluid compositions `(y, x)`.
+fn ternary_lever_rule(
+    feed: &[f64],
+    is: usize,
+    j1: usize,
+    j2: usize,
+    y: &[f64],
+    x: &[f64],
+) -> Option<(f64, f64, f64)> {
+    let det = y[j1] * x[j2] - x[j1] * y[j2];
+    if !det.is_finite() || det.abs() < 1.0e-15 {
+        return None;
+    }
+    let beta_v = (feed[j1] * x[j2] - x[j1] * feed[j2]) / det;
+    let beta_l = (y[j1] * feed[j2] - feed[j1] * y[j2]) / det;
+    let beta_s = feed[is] - beta_v * y[is] - beta_l * x[is];
+    if beta_v.is_finite()
+        && beta_l.is_finite()
+        && beta_s.is_finite()
+        && beta_v > 1.0e-12
+        && beta_l > 1.0e-12
+        && beta_s > 1.0e-12
+        && (beta_v + beta_l + beta_s - 1.0).abs() < 1.0e-10
+    {
+        Some((beta_v, beta_l, beta_s))
+    } else {
+        None
+    }
 }
 
 /// Map the well-scaled residual-fluid solid-component mole fraction `u = z*[is]`

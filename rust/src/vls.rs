@@ -696,13 +696,14 @@ impl<M: FluidSolidModel> SolidEos<M> {
             ));
         }
 
-        // Pure single-active-component check (matches any registered solid present at z = 1).
-        let active_count = feed.iter().filter(|&&v| v > 1.0e-15).count();
-        if active_count == 1
-            && let Some(&is) = present_solids
+        // A pure solid cannot carry even a trace of another component.
+        if let [is] = present_solids.as_slice()
+            && feed
                 .iter()
-                .find(|&&idx| (feed[idx] - 1.0).abs() < 1.0e-12)
+                .enumerate()
+                .all(|(i, &z_i)| i == *is || z_i == 0.0)
         {
+            let is = *is;
             let sf = self.solid_gibbs_fugacity(temperature, pressure, is)?;
             let fug_min = self.fluid().tp_fugacity(
                 temperature,

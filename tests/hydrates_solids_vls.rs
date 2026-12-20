@@ -1379,7 +1379,7 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
         }
     }
 
-    // Trace nonfreezing component closure: PR CO2/N2, CO2 solid, 195 K, 500 kPa, z_N2 = 1e-6 & 1e-8.
+    // Trace nonfreezing component closure for PR CO2/N2 at 195 K and 500 kPa.
     {
         let t_tr = 195.0;
         let p_tr = 5.0e5;
@@ -1411,7 +1411,7 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
             1e-12,
         );
 
-        for q_n2 in [1.0e-6_f64, 1.0e-8_f64] {
+        for q_n2 in [1.0e-6_f64, 1.0e-8_f64, 1.0e-15_f64] {
             let z_tr = [1.0 - q_n2, q_n2];
             let expected_beta_v = q_n2 / (1.0 - y_co2_ref);
             let res = seos.vls_tp_flash(t_tr, p_tr, &z_tr).unwrap();
@@ -1430,7 +1430,14 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
                 res.phases[0].fraction,
                 expected_beta_v,
                 1e-10,
-                1e-18,
+                0.0,
+            );
+            assert_close(
+                &format!("trace z_N2={q_n2:e} nitrogen inventory"),
+                res.phases[0].fraction * res.phases[0].composition[1],
+                q_n2,
+                1e-10,
+                0.0,
             );
             assert!(
                 res.fugacity_residual < 1e-11,

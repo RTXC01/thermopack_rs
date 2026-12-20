@@ -762,6 +762,10 @@ impl<'a> PreparedMultiparameter<'a> {
     }
 
     /// Reduced extensive ideal F=Aideal/(RT) and all first/second T/V/n derivatives.
+    ///
+    /// Evaluates the exact logarithmic density dependence directly from `ideal_cache`
+    /// (`alpha0(T, rho) = alpha0_T(tau) + ln(n) - ln(V) - ln(rho_c)`), so representable
+    /// trace mole numbers (e.g. `1e-160 mol`) remain finite without dividing by `rho^2`.
     pub fn ideal_helmholtz(
         &self,
         volume: f64,
@@ -769,8 +773,35 @@ impl<'a> PreparedMultiparameter<'a> {
     ) -> Result<crate::helmholtz::PureHelmholtz> {
         positive(volume, "total volume")?;
         positive(moles, "mole number")?;
-        let v = volume / moles;
-        self.extensive_jet(self.ideal_jet(v)?, volume, moles)
+        let a = self.ideal_cache;
+        let alpha = a.alpha + moles.ln() - volume.ln() - self.eos.record.rc.ln();
+        let inv_t = 1.0 / self.temperature;
+        let inv_v = 1.0 / volume;
+        let a_t = -a.d_tau * inv_t;
+        let a_tt = (a.d_tautau + 2.0 * a.d_tau) * (inv_t * inv_t);
+        let h = crate::helmholtz::PureHelmholtz {
+            value: moles * alpha,
+            dt: moles * a_t,
+            dv: -moles * inv_v,
+            dn: alpha + 1.0,
+            dtt: moles * a_tt,
+            dtv: 0.0,
+            dtn: a_t,
+            dvv: moles * (inv_v * inv_v),
+            dvn: -inv_v,
+            dnn: 1.0 / moles,
+        };
+        if ![
+            h.value, h.dt, h.dv, h.dn, h.dtt, h.dtv, h.dtn, h.dvv, h.dvn, h.dnn,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Err(Error::InvalidInput(
+                "non-finite extensive Helmholtz derivatives",
+            ));
+        }
+        Ok(h)
     }
 
     fn extensive_jet(

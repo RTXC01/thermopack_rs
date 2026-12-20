@@ -107,6 +107,11 @@ fn eq_properties(v: f64, state: MbwrTvProperties) -> EquilibriumProperties {
     }
 }
 
+enum SaturationResolution {
+    Resolved(Saturation),
+    UnresolvedNearCritical { highest: Saturation },
+}
+
 impl MbwrFluid {
     /// Physical pure-fluid critical point (refined analytically from the EOS,
     /// falling back to the stored MBWR critical table when present).
@@ -124,83 +129,137 @@ impl MbwrFluid {
         Ok(max_rho)
     }
 
-    /// Saturation temperature at pressure `p` using the default critical/triple
-    /// bracket and `max_density`.
-    pub(super) fn saturation_temperature_bounded_default(
+    /// Resolve the saturation state at subcritical pressure `p`, bracketing as
+    /// closely to the critical point as coexistence resolves and returning the
+    /// highest resolvable coexistence state if `p` falls inside an unresolved
+    /// near-critical pressure band `(P_sat(T_highest), P_c)`.
+    fn resolve_saturation_for_caloric(
         &self,
         p: f64,
+        crit: PureCriticalPoint,
         max_density: f64,
-    ) -> Result<Saturation> {
-        let crit = self.resolved_critical_point()?;
+    ) -> Result<SaturationResolution> {
         if p >= crit.pressure {
             return Err(Error::InvalidInput(
                 "pressure at or above MBWR critical pressure",
             ));
         }
-        let t_hi_cap = crit.temperature * (1.0 - 1e-6);
+        let p_tol = 2e-11 * p + 64.0 * f64::EPSILON * p;
         let t_lo_floor = self
             .mbwr()
             .source_triple_point()
             .map(|(t_tr, _)| t_tr * 0.95)
             .unwrap_or(0.35 * crit.temperature)
             .max(1.0);
+        let t_scan_hi = crit.temperature * (1.0 - 1e-6);
+
         // Find a valid lower bracket endpoint where saturation_pressure resolves and P_sat <= p.
-        let mut t_lo = t_lo_floor;
-        let mut found_lo = false;
+        let mut lo_sat: Option<Saturation> = None;
         for step in 0..24 {
             let frac = step as f64 / 24.0;
-            let candidate = t_lo_floor + frac * (t_hi_cap - t_lo_floor);
+            let candidate = t_lo_floor + frac * (t_scan_hi - t_lo_floor);
             if let Ok(sat) = self.saturation_pressure(candidate, max_density) {
+                if (sat.pressure - p).abs() <= p_tol {
+                    return Ok(SaturationResolution::Resolved(sat));
+                }
                 if sat.pressure <= p {
-                    t_lo = candidate;
-                    found_lo = true;
+                    lo_sat = Some(sat);
                     break;
                 }
-                // Try lower temperature if p is below candidate saturation pressure.
                 let mut probe = candidate;
                 for _ in 0..20 {
                     probe *= 0.85;
                     if probe < 1.0 {
                         break;
                     }
-                    if let Ok(s_low) = self.saturation_pressure(probe, max_density)
-                        && s_low.pressure <= p
-                    {
-                        t_lo = probe;
-                        found_lo = true;
-                        break;
+                    if let Ok(s_low) = self.saturation_pressure(probe, max_density) {
+                        if (s_low.pressure - p).abs() <= p_tol {
+                            return Ok(SaturationResolution::Resolved(s_low));
+                        }
+                        if s_low.pressure <= p {
+                            lo_sat = Some(s_low);
+                            break;
+                        }
                     }
                 }
                 break;
             }
         }
-        if !found_lo {
-            return Err(Error::NotConverged(
-                "unable to bracket MBWR saturation temperature from below",
-            ));
-        }
-        // Find a valid upper bracket endpoint near Tc where P_sat >= p.
-        let mut t_hi = t_hi_cap;
-        let mut found_hi = false;
-        for &eps in &[1e-6, 1e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2] {
+        let mut highest = lo_sat.ok_or(Error::NotConverged(
+            "unable to bracket MBWR saturation temperature from below",
+        ))?;
+        let mut t_lo = highest.temperature;
+
+        // Walk coarse-to-fine toward Tc so ordinary pressures terminate on the first probe
+        // while near-critical pressures tighten the lower bracket and track the highest
+        // resolvable coexistence temperature.
+        let mut hi_sat: Option<Saturation> = None;
+        let mut first_fail_t: Option<f64> = None;
+        for &eps in &[
+            1e-2, 5e-3, 1e-3, 5e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6, 3e-7, 1e-7, 3e-8, 1e-8, 3e-9,
+            1e-9, 3e-10, 1e-10,
+        ] {
             let candidate = crit.temperature * (1.0 - eps);
             if candidate <= t_lo {
-                break;
+                continue;
             }
-            if let Ok(sat) = self.saturation_pressure(candidate, max_density)
-                && sat.pressure >= p
-            {
-                t_hi = candidate;
-                found_hi = true;
-                break;
+            match self.saturation_pressure(candidate, max_density) {
+                Ok(sat) => {
+                    if (sat.pressure - p).abs() <= p_tol {
+                        return Ok(SaturationResolution::Resolved(sat));
+                    }
+                    if sat.pressure >= p {
+                        hi_sat = Some(sat);
+                        break;
+                    }
+                    highest = sat;
+                    t_lo = sat.temperature;
+                }
+                Err(_) => {
+                    first_fail_t = Some(candidate);
+                    break;
+                }
             }
         }
-        if !found_hi {
-            return Err(Error::NotConverged(
-                "unable to bracket MBWR saturation temperature from above",
-            ));
+
+        // If the geometric ladder hit the near-critical resolution boundary while
+        // P_sat(highest) < p, refine the boundary by binary search toward Tc.
+        if hi_sat.is_none() {
+            let mut t_ok = highest.temperature;
+            let mut t_fail = first_fail_t.unwrap_or(crit.temperature);
+            for _ in 0..20 {
+                let mid = 0.5 * (t_ok + t_fail);
+                if mid <= t_ok || mid >= t_fail {
+                    break;
+                }
+                match self.saturation_pressure(mid, max_density) {
+                    Ok(sat) => {
+                        if (sat.pressure - p).abs() <= p_tol {
+                            return Ok(SaturationResolution::Resolved(sat));
+                        }
+                        if sat.pressure >= p {
+                            hi_sat = Some(sat);
+                            break;
+                        }
+                        highest = sat;
+                        t_ok = mid;
+                        t_lo = mid;
+                    }
+                    Err(_) => {
+                        t_fail = mid;
+                    }
+                }
+            }
         }
-        self.saturation_temperature(p, t_lo, t_hi, max_density)
+
+        if let Some(upper) = hi_sat {
+            match self.saturation_temperature(p, t_lo, upper.temperature, max_density) {
+                Ok(sat) => Ok(SaturationResolution::Resolved(sat)),
+                Err(_) => Ok(SaturationResolution::UnresolvedNearCritical { highest }),
+            }
+        } else {
+            Ok(SaturationResolution::UnresolvedNearCritical { highest })
+        }
     }
 
     /// Minimum-Gibbs homogeneous pure-fluid state using `default_maximum_density`.
@@ -370,31 +429,91 @@ impl MbwrFluid {
         let c = self.resolved_critical_point()?;
         let mut phase = FlashPhase::Single;
         if p < c.pressure {
-            let sat = self.saturation_temperature_bounded_default(p, max_density)?;
-            let prep_sat = self.prepare(sat.temperature)?;
-            let l = value(&prep_sat.caloric_tv(sat.liquid_volume, 1.0)?);
-            let v = value(&prep_sat.caloric_tv(sat.vapor_volume, 1.0)?);
-            if v <= l {
-                return Err(Error::NotConverged(
-                    "positive MBWR latent caloric difference required",
-                ));
-            }
-            if target >= l && target <= v {
-                if sat.temperature < options.minimum_temperature
-                    || sat.temperature > options.maximum_temperature
-                {
-                    return Err(Error::InvalidInput(
-                        "caloric specification outside temperature bounds",
-                    ));
+            match self.resolve_saturation_for_caloric(p, c, max_density)? {
+                SaturationResolution::Resolved(sat) => {
+                    let prep_sat = self.prepare(sat.temperature)?;
+                    let l_state = prep_sat.caloric_tv(sat.liquid_volume, 1.0)?;
+                    let v_state = prep_sat.caloric_tv(sat.vapor_volume, 1.0)?;
+                    let l = value(&l_state);
+                    let v = value(&v_state);
+                    if v <= l {
+                        return Err(Error::NotConverged(
+                            "positive MBWR latent caloric difference required",
+                        ));
+                    }
+                    // Account for inverse-saturation temperature uncertainty when classifying
+                    // saturated endpoints (beta = 0 or beta = 1) so forward saturated targets
+                    // stay TwoPhase rather than misclassifying as single-phase.
+                    let cal_scale = match mode {
+                        Mode::Enthalpy => R * sat.temperature,
+                        Mode::Entropy => R,
+                    };
+                    let dt_sat = (2e-10 * p / sat.dpdt.abs().max(1e-30))
+                        .max(64.0 * f64::EPSILON * sat.temperature);
+                    let slope = |st: &MbwrTvProperties| -> f64 {
+                        let cp = st.heat_capacity_p.unwrap_or(0.0).abs();
+                        match mode {
+                            Mode::Enthalpy => cp,
+                            Mode::Entropy => cp / sat.temperature,
+                        }
+                    };
+                    let tol_l = (options.scaled_tolerance * cal_scale)
+                        .max(1e-8 * cal_scale)
+                        .max(4.0 * slope(&l_state) * dt_sat)
+                        .min(0.25 * (v - l));
+                    let tol_v = (options.scaled_tolerance * cal_scale)
+                        .max(1e-8 * cal_scale)
+                        .max(4.0 * slope(&v_state) * dt_sat)
+                        .min(0.25 * (v - l));
+                    if target >= l - tol_l && target <= v + tol_v {
+                        if sat.temperature < options.minimum_temperature
+                            || sat.temperature > options.maximum_temperature
+                        {
+                            return Err(Error::InvalidInput(
+                                "caloric specification outside temperature bounds",
+                            ));
+                        }
+                        let beta = ((target - l) / (v - l)).clamp(0.0, 1.0);
+                        return Ok(split(sat, beta));
+                    }
+                    if target < l - tol_l {
+                        phase = FlashPhase::Liquid;
+                        options.maximum_temperature =
+                            options.maximum_temperature.min(sat.temperature);
+                    } else {
+                        phase = FlashPhase::Vapor;
+                        options.minimum_temperature =
+                            options.minimum_temperature.max(sat.temperature);
+                    }
                 }
-                return Ok(split(sat, (target - l) / (v - l)));
-            }
-            if target < l {
-                phase = FlashPhase::Liquid;
-                options.maximum_temperature = options.maximum_temperature.min(sat.temperature);
-            } else {
-                phase = FlashPhase::Vapor;
-                options.minimum_temperature = options.minimum_temperature.max(sat.temperature);
+                SaturationResolution::UnresolvedNearCritical { highest } => {
+                    // Pressure lies inside the tiny near-critical band where coexistence
+                    // cannot be resolved. Allow certified homogeneous targets strictly
+                    // outside the unresolved interval [highest.temperature, c.temperature].
+                    let t_low = highest.temperature;
+                    let t_high = c.temperature;
+                    let v_low = self
+                        .mbwr()
+                        .prepare_equilibrium(t_low, max_density)?
+                        .volume(p, Phase::MinimumGibbs)?;
+                    let val_low = value(&self.caloric_tv(t_low, v_low, 1.0)?);
+                    let v_high = self
+                        .mbwr()
+                        .prepare_equilibrium(t_high, max_density)?
+                        .volume(p, Phase::MinimumGibbs)?;
+                    let val_high = value(&self.caloric_tv(t_high, v_high, 1.0)?);
+                    if target < val_low {
+                        phase = FlashPhase::Liquid;
+                        options.maximum_temperature = options.maximum_temperature.min(t_low);
+                    } else if target > val_high {
+                        phase = FlashPhase::Single;
+                        options.minimum_temperature = options.minimum_temperature.max(t_high);
+                    } else {
+                        return Err(Error::NotConverged(
+                            "unable to resolve near-critical MBWR saturation interval",
+                        ));
+                    }
+                }
             }
         }
         if options.minimum_temperature >= options.maximum_temperature {

@@ -2132,3 +2132,450 @@ fn all_non_cubic_fres_vvv_and_lj_uv_boundary() {
         Err(Error::Unsupported(_)) | Err(Error::UnsupportedDetail(_))
     ));
 }
+
+#[test]
+fn mbwr_stable_density_rejects_unstable_roots_and_recovers_bounded_physical_root() {
+    // PRRT_kwDOVJkJcc7GvXuj: C3 at 407 K, 100 MPa and N2 at 139 K, 100 MPa must never
+    // return mechanically unstable legacy roots; they must recover stable, pressure-closing
+    // bounded physical roots while keeping baseline_stable_density intact.
+    let c3 = Mbwr::new(MbwrKind::Mbwr32, "C3").unwrap();
+    let crit_c3 = c3.source_density_parameters().unwrap();
+    let c3_stab = c3.stable_density(407.0, 1.0e8, crit_c3).unwrap();
+    assert!(c3_stab.density > 0.0 && c3_stab.density.is_finite());
+    assert!(c3_stab.pressure_converged);
+    assert!(c3_stab.mechanically_stable);
+    assert!(c3_stab.pressure_density_derivative > 0.0);
+    assert_close(
+        "C3 407K 100MPa stable density",
+        c3_stab.density,
+        12_232.492_3,
+        1e-4,
+        1.0,
+    );
+    let c3_eq = c3
+        .prepare_equilibrium(407.0, 4.5 * crit_c3.critical_density)
+        .unwrap();
+    let c3_v_ref = c3_eq.volume(1.0e8, Phase::MinimumGibbs).unwrap();
+    assert_close(
+        "C3 matches bounded TP",
+        c3_stab.density,
+        1.0 / c3_v_ref,
+        1e-9,
+        1e-6,
+    );
+    assert_eq!(
+        c3_stab.path,
+        thermopack_rs::MbwrDensityPath::BoundedPhysicalFallback
+    );
+
+    let n2 = Mbwr::new(MbwrKind::Mbwr32, "N2").unwrap();
+    let crit_n2 = n2.source_density_parameters().unwrap();
+    let n2_stab = n2.stable_density(139.0, 1.0e8, crit_n2).unwrap();
+    assert!(n2_stab.density > 0.0 && n2_stab.density.is_finite());
+    assert!(n2_stab.pressure_converged);
+    assert!(n2_stab.mechanically_stable);
+    assert!(n2_stab.pressure_density_derivative > 0.0);
+    assert!(
+        n2_stab.density < 50_000.0,
+        "must not return spurious 120k mol/m3 root: {n2_stab:?}"
+    );
+    let n2_eq = n2
+        .prepare_equilibrium(139.0, 4.5 * crit_n2.critical_density)
+        .unwrap();
+    let n2_v_ref = n2_eq.volume(1.0e8, Phase::MinimumGibbs).unwrap();
+    assert_close(
+        "N2 matches bounded TP",
+        n2_stab.density,
+        1.0 / n2_v_ref,
+        1e-9,
+        1e-6,
+    );
+
+    // Baseline path remains preserved for exact source parity on C1 at 150 K, 1 MPa.
+    let c1 = Mbwr::new(MbwrKind::Mbwr32, "C1").unwrap();
+    let crit_c1 = c1.source_density_parameters().unwrap();
+    let c1_base = c1.baseline_stable_density(150.0, 1.0e6, crit_c1).unwrap();
+    let c1_phys = c1.stable_density(150.0, 1.0e6, crit_c1).unwrap();
+    assert_eq!(c1_base.phase, Phase::Liquid);
+    assert_eq!(c1_phys.phase, Phase::Vapor);
+    assert!(c1_phys.mechanically_stable && c1_phys.pressure_converged);
+}
+
+#[test]
+fn mbwr_find_extremum_and_meta_extrem_certify_residual_and_curvature() {
+    // PRRT_kwDOVJkJcc7GvXul: stalled pressure-cap backtracking must NOT report found=true.
+    let c1 = Mbwr::new(MbwrKind::Mbwr32, "C1").unwrap();
+    let crit = c1.source_density_parameters().unwrap();
+    let prep_150 = c1.prepare_baseline_density(150.0, crit).unwrap();
+    let capped = prep_150.find_extremum(1.0e6, Phase::Vapor, 1.0e-3).unwrap();
+    assert!(
+        !capped.found,
+        "pressure-cap stalled point (dP/drho={}) must not be certified as spinodal: {capped:?}",
+        capped.pressure_density_derivative
+    );
+    assert!(capped.pressure_density_derivative > 100.0);
+
+    // True vapor spinodal at 150 K, p_in = 2.0 MPa (> P_spin_vap) IS certified with d^2P/drho^2 < 0.
+    let ext_v = prep_150.find_extremum(2.0e6, Phase::Vapor, 1.0e-3).unwrap();
+    assert!(ext_v.found);
+    let qv = c1
+        .prepare(150.0)
+        .unwrap()
+        .pressure_density(ext_v.density)
+        .unwrap();
+    assert!(qv.drho.abs() < 1e-3);
+    assert!(qv.drhorho < 0.0, "vapor spinodal must be concave: {qv:?}");
+    let meta_v = prep_150.density_meta_extrem(2.0e6, Phase::Vapor).unwrap();
+    assert_eq!(meta_v.path, thermopack_rs::MbwrDensityPath::MetaExtremum);
+    assert_close("meta_v density", meta_v.density, ext_v.density, 1e-9, 1e-6);
+
+    // True liquid spinodal at 185 K, p_in = 1.0 MPa (< P_spin_liq) IS certified with d^2P/drho^2 > 0.
+    let prep_185 = c1.prepare_baseline_density(185.0, crit).unwrap();
+    let ext_l = prep_185
+        .find_extremum(1.0e6, Phase::Liquid, 18_000.0)
+        .unwrap();
+    assert!(ext_l.found);
+    let ql = c1
+        .prepare(185.0)
+        .unwrap()
+        .pressure_density(ext_l.density)
+        .unwrap();
+    assert!(ql.drho.abs() < 1e-2);
+    assert!(ql.drhorho > 0.0, "liquid spinodal must be convex: {ql:?}");
+
+    // Liquid negative-pressure seed where P < 0 and dP/drho > 0 must NOT falsely report found=true.
+    let neg_p_liq = prep_150
+        .find_extremum(1.0e5, Phase::Liquid, 18_500.0)
+        .unwrap();
+    if neg_p_liq.found {
+        let q = c1
+            .prepare(150.0)
+            .unwrap()
+            .pressure_density(neg_p_liq.density)
+            .unwrap();
+        assert!(
+            q.drho.abs() < 1e-2 && q.drhorho > 0.0,
+            "any found=true must certify spinodal: {q:?}"
+        );
+    }
+    // Supercritical T > Tc has no spinodal; find_extremum must return found=false and
+    // density_meta_extrem must NOT publish MetaExtremum.
+    let prep_super = c1.prepare_baseline_density(250.0, crit).unwrap();
+    let sup_v = prep_super
+        .find_extremum(5.0e6, Phase::Vapor, 1.0e-3)
+        .unwrap();
+    assert!(!sup_v.found);
+    let sup_meta = prep_super.density_meta_extrem(5.0e6, Phase::Vapor).unwrap();
+    assert_ne!(sup_meta.path, thermopack_rs::MbwrDensityPath::MetaExtremum);
+}
+
+#[test]
+fn mbwr_near_critical_and_saturated_endpoint_ph_ps_roundtrips() {
+    let fluid = MbwrFluid::new(MbwrKind::Mbwr32, "C1").unwrap();
+
+    // PRRT_kwDOVJkJcc7GvXum repro A: near-critical forward-reachable saturated state.
+    let t_nc = 190.5535317666352;
+    let sat_nc = fluid.saturated_flash(t_nc, 0.5).unwrap();
+    let props_nc = fluid.equilibrium_properties(&sat_nc).unwrap();
+    let ph_nc = fluid.ph_flash(sat_nc.pressure, props_nc.enthalpy).unwrap();
+    let ps_nc = fluid.ps_flash(sat_nc.pressure, props_nc.entropy).unwrap();
+    assert_eq!(ph_nc.phase, FlashPhase::TwoPhase);
+    assert_eq!(ps_nc.phase, FlashPhase::TwoPhase);
+    assert_close("near-crit PH T", ph_nc.temperature, t_nc, 1e-7, 1e-5);
+    assert_close("near-crit PS T", ps_nc.temperature, t_nc, 1e-7, 1e-5);
+    assert_close("near-crit PH beta", ph_nc.vapor_fraction, 0.5, 1e-4, 1e-4);
+    assert_close("near-crit PS beta", ps_nc.vapor_fraction, 0.5, 1e-4, 1e-4);
+    let ph_nc_props = fluid.equilibrium_properties(&ph_nc).unwrap();
+    let ps_nc_props = fluid.equilibrium_properties(&ps_nc).unwrap();
+    assert_close(
+        "near-crit PH H closure",
+        ph_nc_props.enthalpy,
+        props_nc.enthalpy,
+        1e-6,
+        1e-3,
+    );
+    assert_close(
+        "near-crit PS S closure",
+        ps_nc_props.entropy,
+        props_nc.entropy,
+        1e-6,
+        1e-5,
+    );
+
+    // PRRT_kwDOVJkJcc7GvXum repro B: homogeneous state at subcritical P very close to Pc.
+    let p_near_pc = 4_598_869.970_439_455_5;
+    let hom_nc = fluid.tp_flash(250.0, p_near_pc).unwrap();
+    let hom_props = fluid.equilibrium_properties(&hom_nc).unwrap();
+    let ph_hom = fluid.ph_flash(p_near_pc, hom_props.enthalpy).unwrap();
+    let ps_hom = fluid.ps_flash(p_near_pc, hom_props.entropy).unwrap();
+    assert_close("near-Pc hom PH T", ph_hom.temperature, 250.0, 1e-7, 1e-5);
+    assert_close("near-Pc hom PS T", ps_hom.temperature, 250.0, 1e-7, 1e-5);
+    assert_ne!(ph_hom.phase, FlashPhase::TwoPhase);
+    assert_ne!(ps_hom.phase, FlashPhase::TwoPhase);
+    let ph_hom_props = fluid.equilibrium_properties(&ph_hom).unwrap();
+    let ps_hom_props = fluid.equilibrium_properties(&ps_hom).unwrap();
+    assert_close(
+        "near-Pc hom PH H",
+        ph_hom_props.enthalpy,
+        hom_props.enthalpy,
+        1e-8,
+        1e-5,
+    );
+    assert_close(
+        "near-Pc hom PS S",
+        ps_hom_props.entropy,
+        hom_props.entropy,
+        1e-8,
+        1e-7,
+    );
+
+    // PRRT_kwDOVJkJcc7GvXuq: both saturated endpoints (beta=0.0 and beta=1.0) must remain
+    // TwoPhase with equilibrium_response == None and matching two-phase speed of sound!
+    for &beta in &[0.0, 1.0] {
+        let fl = fluid.saturated_flash(150.0, beta).unwrap();
+        let props = fluid.equilibrium_properties(&fl).unwrap();
+        let c_ref = fluid.equilibrium_speed_of_sound(&fl).unwrap();
+        assert!(fluid.equilibrium_response(&fl).unwrap().is_none());
+
+        let ph = fluid.ph_flash(fl.pressure, props.enthalpy).unwrap();
+        assert_eq!(
+            ph.phase,
+            FlashPhase::TwoPhase,
+            "PH endpoint beta={beta} must stay TwoPhase"
+        );
+        assert!(fluid.equilibrium_response(&ph).unwrap().is_none());
+        assert_close(
+            &format!("PH endpoint beta={beta} q"),
+            ph.vapor_fraction,
+            beta,
+            1e-7,
+            1e-7,
+        );
+        assert_close(
+            &format!("PH endpoint beta={beta} sound"),
+            fluid.equilibrium_speed_of_sound(&ph).unwrap(),
+            c_ref,
+            1e-5,
+            1e-4,
+        );
+
+        let ps = fluid.ps_flash(fl.pressure, props.entropy).unwrap();
+        assert_eq!(
+            ps.phase,
+            FlashPhase::TwoPhase,
+            "PS endpoint beta={beta} must stay TwoPhase"
+        );
+        assert!(fluid.equilibrium_response(&ps).unwrap().is_none());
+        assert_close(
+            &format!("PS endpoint beta={beta} q"),
+            ps.vapor_fraction,
+            beta,
+            1e-7,
+            1e-7,
+        );
+        assert_close(
+            &format!("PS endpoint beta={beta} sound"),
+            fluid.equilibrium_speed_of_sound(&ps).unwrap(),
+            c_ref,
+            1e-5,
+            1e-4,
+        );
+    }
+}
+
+#[test]
+fn meos_ideal_mixture_trace_moles_and_selective_facade_equivalence() {
+    // PRRT_kwDOVJkJcc7GvXur: representable positive trace moles below LOG_CUTOFF (1e-100)
+    // must use exact analytic logarithmic identities in BOTH TV ideal_helmholtz_tv and TP total_tp.
+    let mix = MultiparameterIdealMixture::new(&["C3", "R134A"]).unwrap();
+    let t = 330.0;
+    let v = 0.006;
+    let n_tv = [1.4, 1.0e-160];
+    let fid = mix.ideal_helmholtz_tv(t, v, &n_tv).unwrap();
+    assert!(
+        fid.all_finite(),
+        "trace n=1e-160 TV ideal Helmholtz must be finite"
+    );
+    assert_close("trace F_nn[1,1]", fid.f_nn[3], 1.0e160, 1e-13, 1.0);
+    assert_close("trace F_Vn[1]", fid.f_vn[1], -1.0 / v, 1e-13, 1e-12);
+    assert_close("trace F_V", fid.f_v, -(n_tv[0] + n_tv[1]) / v, 1e-13, 1e-12);
+    assert_close(
+        "trace F_VV",
+        fid.f_vv,
+        (n_tv[0] + n_tv[1]) / (v * v),
+        1e-13,
+        1e-10,
+    );
+    // Exact Euler identity: n . F_n = F + sum(n) (for ideal gas: sum n_i (a0_i + 1) = F + N)
+    let n_dot_fn = n_tv[0] * fid.f_n[0] + n_tv[1] * fid.f_n[1];
+    assert_close(
+        "trace TV Euler",
+        n_dot_fn,
+        fid.f + n_tv[0] + n_tv[1],
+        1e-13,
+        1e-12,
+    );
+
+    // Pure Multiparameter::ideal_helmholtz also handles trace moles without 1/rho^2 overflow.
+    let c3 = Multiparameter::new("C3").unwrap();
+    let pure_fid = c3.prepare(t).unwrap().ideal_helmholtz(v, 1.0e-160).unwrap();
+    assert_close("pure trace F_nn", pure_fid.dnn, 1.0e160, 1e-13, 1.0);
+    assert_close("pure trace F_Vn", pure_fid.dvn, -1.0 / v, 1e-13, 1e-12);
+
+    // Strictly positive trace below LOG_CUTOFF in TP total_tp: exact mixing & exact Hessian!
+    let p = 5.0e5;
+    let n_tp = [1.4, 1.0e-120];
+    let st_trace = mix.total_tp(t, p, &n_tp, Phase::Vapor).unwrap();
+    let total_n = n_tp[0] + n_tp[1];
+    let expected_dmu2_dn2 = R * t * (1.0 / n_tp[1] - 1.0 / total_n);
+    assert_close(
+        "trace TP dmu2/dn2",
+        st_trace.chemical_potentials_dn[3],
+        expected_dmu2_dn2,
+        1e-12,
+        1.0,
+    );
+    // Exact Euler summability G = sum n_i * mu_i even at n_2 = 1e-120!
+    let euler_g =
+        n_tp[0] * st_trace.chemical_potentials[0] + n_tp[1] * st_trace.chemical_potentials[1];
+    assert_close(
+        "trace TP Euler G",
+        euler_g,
+        st_trace.gibbs_energy,
+        1e-13,
+        1e-10,
+    );
+
+    // Documented zero-mole convention preserved identically when n_i == 0.0!
+    let n_zero = [1.4, 0.0];
+    let st_zero = mix.total_tp(t, p, &n_zero, Phase::Vapor).unwrap();
+    let expected_zero_dmu2 = R * t * (1.0 / (1.0e-100 * 1.4) - 1.0 / 1.4);
+    assert_close(
+        "zero-mole TP dmu2/dn2",
+        st_zero.chemical_potentials_dn[3],
+        expected_zero_dmu2,
+        1e-12,
+        1.0,
+    );
+    let fid_zero = mix.ideal_helmholtz_tv(t, v, &n_zero).unwrap();
+    assert_close("zero-mole TV F_nn", fid_zero.f_nn[3], 1.0e100, 1e-12, 1.0);
+
+    // Selective ThermoModel facade routes must match MultiparameterIdealMixture::total_tp
+    // across Vapor, Liquid, and MinimumGibbs!
+    let tm = ThermoModel::init_multiparameter("C3,R134A", "NIST_MEOS_MIX", "IIR").unwrap();
+    let mix_iir =
+        MultiparameterIdealMixture::with_reference_state(&["C3", "R134A"], MeosReferenceState::Iir)
+            .unwrap();
+    let z = [0.6, 0.4];
+    for phase in [Phase::Vapor, Phase::Liquid, Phase::MinimumGibbs] {
+        let st = mix_iir.total_tp(320.0, 8.0e5, &z, phase).unwrap();
+        let vol_scalar = tm.volume_tp_value(320.0, 8.0e5, &z, phase).unwrap();
+        assert_close(
+            "facade volume_tp_value",
+            vol_scalar,
+            st.volume,
+            1e-14,
+            1e-16,
+        );
+
+        let zf = tm.zfac(320.0, 8.0e5, &z, phase).unwrap();
+        assert_close(
+            "facade z",
+            zf.value,
+            st.compressibility_factor,
+            1e-14,
+            1e-15,
+        );
+        assert_close(
+            "facade dzdt",
+            zf.dt,
+            st.compressibility_factor_dt,
+            1e-14,
+            1e-15,
+        );
+        assert_close(
+            "facade dzdp",
+            zf.dp,
+            st.compressibility_factor_dp,
+            1e-14,
+            1e-18,
+        );
+        for i in 0..2 {
+            assert_close(
+                "facade dzdn",
+                zf.dn[i],
+                st.compressibility_factor_dn[i],
+                1e-14,
+                1e-15,
+            );
+        }
+
+        let th = tm.thermo(320.0, 8.0e5, &z, phase).unwrap();
+        assert_close("facade thermo v", th.volume, st.volume, 1e-14, 1e-16);
+        for i in 0..2 {
+            assert_close(
+                "facade ln_phi",
+                th.ln_phi[i],
+                st.ln_fugacity_coefficients[i],
+                1e-14,
+                1e-15,
+            );
+            assert_close(
+                "facade dlnphi_dt",
+                th.dlnphi_dt[i],
+                st.ln_fugacity_coefficients_dt[i],
+                1e-14,
+                1e-15,
+            );
+            assert_close(
+                "facade dlnphi_dp",
+                th.dlnphi_dp[i],
+                st.ln_fugacity_coefficients_dp[i],
+                1e-14,
+                1e-18,
+            );
+        }
+
+        let h_tot = tm.enthalpy(320.0, 8.0e5, &z, phase, false).unwrap();
+        let h_res = tm.enthalpy(320.0, 8.0e5, &z, phase, true).unwrap();
+        let s_tot = tm.entropy(320.0, 8.0e5, &z, phase, false).unwrap();
+        let s_res = tm.entropy(320.0, 8.0e5, &z, phase, true).unwrap();
+        let g_tot = tm.gibbs(320.0, 8.0e5, &z, phase, false).unwrap();
+        let g_res = tm.residual_gibbs(320.0, 8.0e5, &z, phase).unwrap();
+        assert_close("facade H tot", h_tot.value, st.enthalpy, 1e-13, 1e-9);
+        assert_close(
+            "facade H res",
+            h_res.value,
+            st.residual_enthalpy,
+            1e-13,
+            1e-9,
+        );
+        assert_close("facade S tot", s_tot.value, st.entropy, 1e-13, 1e-11);
+        assert_close(
+            "facade S res",
+            s_res.value,
+            st.residual_entropy,
+            1e-13,
+            1e-11,
+        );
+        assert_close("facade G tot", g_tot.value, st.gibbs_energy, 1e-13, 1e-9);
+        assert_close(
+            "facade G res",
+            g_res.value,
+            st.residual_gibbs_energy,
+            1e-13,
+            1e-9,
+        );
+        for i in 0..2 {
+            assert_close("facade H_dn", h_tot.dn[i], st.enthalpy_dn[i], 1e-13, 1e-9);
+            assert_close("facade S_dn", s_tot.dn[i], st.entropy_dn[i], 1e-13, 1e-11);
+            assert_close(
+                "facade mu",
+                g_tot.dn[i],
+                st.chemical_potentials[i],
+                1e-13,
+                1e-9,
+            );
+        }
+    }
+}

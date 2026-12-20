@@ -161,6 +161,100 @@ fn main() {
         "meos_mix direct vs ThermoModel checksum mismatch: {ck_mix_direct} vs {ck_mix_facade}"
     );
 
+    // Selective residual-only & scalar volume facade paths vs direct residual_tp
+    let ck_mix_vol_res = bench_ns(
+        "direct_meos_mix_residual_tp_volume",
+        rounds,
+        mix_iters,
+        |i| {
+            let t = 320.0 + (i % 30) as f64;
+            let p = 4.0e5 + (i % 20) as f64 * 1.0e4;
+            let st = black_box(&mix)
+                .residual_tp(black_box(t), black_box(p), black_box(&z2), Phase::Vapor)
+                .unwrap();
+            st.compressibility_factor * thermopack_rs::R * t / p
+        },
+    );
+    let ck_mix_vol_tm = bench_ns(
+        "thermo_model_meos_mix_volume_scalar",
+        rounds,
+        mix_iters,
+        |i| {
+            let t = 320.0 + (i % 30) as f64;
+            let p = 4.0e5 + (i % 20) as f64 * 1.0e4;
+            black_box(&tm_mix)
+                .volume_tp_value(black_box(t), black_box(p), black_box(&z2), Phase::Vapor)
+                .unwrap()
+        },
+    );
+    assert!(
+        (ck_mix_vol_res - ck_mix_vol_tm).abs() <= 1e-12 * ck_mix_vol_res.abs().max(1.0),
+        "meos_mix volume checksum mismatch: {ck_mix_vol_res} vs {ck_mix_vol_tm}"
+    );
+
+    let ck_mix_fug_res = bench_ns(
+        "direct_meos_mix_residual_tp_fugacity",
+        rounds,
+        mix_iters,
+        |i| {
+            let t = 320.0 + (i % 30) as f64;
+            let p = 4.0e5 + (i % 20) as f64 * 1.0e4;
+            let st = black_box(&mix)
+                .residual_tp(black_box(t), black_box(p), black_box(&z2), Phase::Vapor)
+                .unwrap();
+            st.ln_fugacity_coefficients[0] + st.ln_fugacity_coefficients_dt[1] * 100.0
+        },
+    );
+    let ck_mix_fug_tm = bench_ns("thermo_model_meos_mix_thermo", rounds, mix_iters, |i| {
+        let t = 320.0 + (i % 30) as f64;
+        let p = 4.0e5 + (i % 20) as f64 * 1.0e4;
+        let th = black_box(&tm_mix)
+            .thermo(black_box(t), black_box(p), black_box(&z2), Phase::Vapor)
+            .unwrap();
+        th.ln_phi[0] + th.dlnphi_dt[1] * 100.0
+    });
+    assert!(
+        (ck_mix_fug_res - ck_mix_fug_tm).abs() <= 1e-12 * ck_mix_fug_res.abs().max(1.0),
+        "meos_mix thermo checksum mismatch: {ck_mix_fug_res} vs {ck_mix_fug_tm}"
+    );
+
+    let ck_mix_hres_direct = bench_ns(
+        "direct_meos_mix_residual_tp_enthalpy",
+        rounds,
+        mix_iters,
+        |i| {
+            let t = 320.0 + (i % 30) as f64;
+            let p = 4.0e5 + (i % 20) as f64 * 1.0e4;
+            let st = black_box(&mix)
+                .residual_tp(black_box(t), black_box(p), black_box(&z2), Phase::Vapor)
+                .unwrap();
+            st.residual_enthalpy * 1.0e-3 + st.residual_enthalpy_dt
+        },
+    );
+    let ck_mix_hres_tm = bench_ns(
+        "thermo_model_meos_mix_residual_enthalpy",
+        rounds,
+        mix_iters,
+        |i| {
+            let t = 320.0 + (i % 30) as f64;
+            let p = 4.0e5 + (i % 20) as f64 * 1.0e4;
+            let h = black_box(&tm_mix)
+                .enthalpy(
+                    black_box(t),
+                    black_box(p),
+                    black_box(&z2),
+                    Phase::Vapor,
+                    true,
+                )
+                .unwrap();
+            h.value * 1.0e-3 + h.dt
+        },
+    );
+    assert!(
+        (ck_mix_hres_direct - ck_mix_hres_tm).abs() <= 1e-12 * ck_mix_hres_direct.abs().max(1.0),
+        "meos_mix residual enthalpy checksum mismatch: {ck_mix_hres_direct} vs {ck_mix_hres_tm}"
+    );
+
     let ck_fid_direct = bench_ns(
         "direct_meos_mix_fideal_tv",
         rounds,

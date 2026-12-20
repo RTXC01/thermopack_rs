@@ -30,12 +30,25 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     speed of sound remain invariant while `(h, s)` satisfy the chosen reference
     definition.
 - **`MultiparameterIdealMixture` (`NIST_MEOS_MIX`) completion** —
-  `rust/src/multiparameter_ideal_mixture.rs`, `rust/src/thermo_model.rs`:
+  `rust/src/multiparameter_ideal_mixture.rs`, `rust/src/multiparameter.rs`,
+  `rust/src/thermo_model.rs`:
   - Adds `total_tp` (`MultiparameterIdealMixtureTotalState`) with total
     calorics (`H`, `S`, `G`, `U`, `A`, `Cp`, `Cv`, speed of sound) and full
     unconstrained mole derivatives (`dV/dn_i`, `dZ/dn_i`, `dH/dn_i`, `dS/dn_i`,
     `dG/dn_i = mu_i`, `d(mu_i)/dn_j`), plus `ideal_helmholtz_tv` dispatched via
     `ThermoModel::fideal_ne_tv`.
+  - Evaluates the exact logarithmic ideal-gas density dependence directly in
+    `PreparedMultiparameter::ideal_helmholtz` (no `1 / rho^2` division) and
+    applies a consistent trace/zero-mole convention across TP and TV: strictly
+    positive representable trace moles (including below `LOG_CUTOFF = 1e-100`,
+    tested at `1e-120` in TP and `1e-160` in TV) use exact logarithms and exact
+    Hessians `d(mu_i)/dn_j`, while exact zero moles use `LOG_CUTOFF`
+    regularization.
+  - Selective residual-only / scalar-volume facade routes (`molar_volume_tp`,
+    `zfac_tp`, `fugacity_tp`, `enthalpy_tp`, `entropy_tp`, `gibbs_tp`) avoid
+    unnecessary `ideal_jet` evaluations and intermediate allocations on
+    `ThermoModel` calls while preserving `Phase::MinimumGibbs` and exact
+    physical derivatives.
   - Preserves fail-closed `Error::Unsupported` on `fres_ne_tv` and
     `fres_vvv_tv` (matching upstream `TV_CalcFres`).
 - **MBWR completion** — `rust/src/mbwr.rs`, `rust/src/mbwr_density.rs`,
@@ -44,15 +57,28 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   `rust/src/mbwr_caloric/mbwr_response.rs`:
   - Model-specific pure flashes (`tp_flash`, `saturated_flash`, `ph_flash`,
     `ps_flash`, `uv_flash`, `sv_flash`, `equilibrium_tv`) reusing qualified
-    MBWR coexistence and caloric kernels.
+    MBWR coexistence and caloric kernels, with tight near-critical upper
+    saturation bracketing (`eps` down to `1e-10` plus binary boundary
+    refinement), certified homogeneous fallback outside any unresolved
+    near-critical saturation band, and scaled caloric endpoint tolerances so
+    forward saturated endpoints (`beta = 0.0` and `beta = 1.0`) preserve
+    `FlashPhase::TwoPhase`, `equilibrium_response == None`, and two-phase
+    acoustic speed.
   - Equilibrium TP response (`equilibrium_response`) and equilibrium speed of
     sound (`equilibrium_speed_of_sound` physical + `baseline_equilibrium_speed_of_sound`).
-  - Physical SI `Mbwr::stable_density` alongside exact-source
-    `Mbwr::baseline_stable_density` (preserving Fortran's `MBWR_stableDensity`
-    factor-1000 volume unit bug separately).
+  - Physical SI `Mbwr::stable_density` filtering every legacy candidate for
+    positivity, pressure closure, and mechanical stability and falling back to
+    the bounded physical equilibrium solver (`MbwrDensityPath::BoundedPhysicalFallback`)
+    when legacy seeds fail or go unstable (e.g. `C3` at `407 K, 100 MPa`, `N2`
+    at `139 K, 100 MPa`), alongside exact-source `Mbwr::baseline_stable_density`
+    (preserving Fortran's `MBWR_stableDensity` factor-1000 volume unit bug
+    separately).
   - Repaired `PreparedMbwrDensity::find_extremum` (fixing Fortran
-    `src/mbwr.f90:1443`'s inverted liquid convexity sign) and
-    `density_meta_extrem` (fixing `newton_density`'s `rho_new = -1` overwrite).
+    `src/mbwr.f90:1443`'s inverted liquid convexity sign and certifying a
+    conditioned `dP/drho` residual plus requested spinodal curvature on every
+    `found = true` exit, including the liquid negative-pressure branch) and
+    `density_meta_extrem` (fixing `newton_density`'s `rho_new = -1` overwrite
+    and only publishing `MetaExtremum` for certified spinodals).
   - Explicit source-backed legacy metadata diagnostics (`MbwrMetadataStatus`)
     classifying all 65 database fits (`18 DefaultCriticalTable`,
     `14 DefaultCoarseGrid`, `16 ComponentDataOnly`, `1 StoredCriticalOnly`
@@ -66,7 +92,10 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   - Analytic third-order volume derivatives (`residual_density_third`,
     `fres_vvv`).
   - Equilibrium TP response (`equilibrium_response`) and equilibrium speed of
-    sound (`equilibrium_speed_of_sound` physical + `baseline_equilibrium_speed_of_sound`).
+    sound (`equilibrium_speed_of_sound` physical + `baseline_equilibrium_speed_of_sound`),
+    sharing strict pure-split validation across properties, response, and both
+    acoustic paths (accepting valid saturated endpoints while rejecting
+    malformed compositions, phase fractions, or off-coexistence pressures).
 - **Analytic non-cubic `F_VVV` (`fres_vvv_tv` and `pressure_tv().d2p_dv2`)** —
   `rust/src/association.rs`, `rust/src/multiparameter_equilibrium.rs`,
   `rust/src/mbwr.rs`, `rust/src/mbwr_caloric.rs`, `rust/src/pets.rs`,
@@ -123,7 +152,7 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     6. `tv_fres_vvv_noncubic_stops`
     7. `pt_pseudo_c1_co2` vs `pt_pseudo_co2_c1` (component-order asymmetry)
     8. `mbwr_find_extremum_liquid_sign` (inverted convexity guard)
-- **Independent Rust verification** (`tests/residual_eos_completion.rs`, 8 tests):
+- **Independent Rust verification** (`tests/residual_eos_completion.rs`, 13 tests):
   - Strict fixture manifest rejection (empty, bad header, truncated, tag
     mismatch, NaN, duplicate case).
   - Centered finite-difference, Euler homogeneity, zero-mole stability,
@@ -133,13 +162,22 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   - Exact reference-state offset constraints and property invariance across all
     6 `MeosReferenceState` values on `C3` and `R134A`.
   - Unconstrained mole derivatives, Euler summability, Gibbs–Duhem identity,
-    and TV `Fideal` FD checks for `MultiparameterIdealMixture`.
-  - MBWR `TP`/`PH`/`PS`/`UV`/`SV`/equilibrium-`TV` round-trips, isentropic FD
-    for homogeneous & two-phase speed of sound, physical vs baseline
-    `stable_density`, vapor & liquid `find_extremum` (`dP/drho == 0`) &
-    `density_meta_extrem`, and exhaustive 65-record `MbwrMetadataStatus` audit.
+    TV `Fideal` FD checks, strictly positive trace-mole consistency below
+    `LOG_CUTOFF` (`1e-120` in TP, `1e-160` in TV), preserved zero-mole
+    regularization, and selective `ThermoModel` facade equivalence across
+    `Vapor`, `Liquid`, and `MinimumGibbs` for `MultiparameterIdealMixture`.
+  - MBWR `TP`/`PH`/`PS`/`UV`/`SV`/equilibrium-`TV` round-trips, near-critical
+    latent (`190.5535317666352 K`) and near-`Pc` homogeneous (`250 K,
+    4,598,869.97 Pa`) PH/PS round-trips, saturated endpoint (`beta = 0.0` and
+    `1.0`) PH/PS phase/response/sound preservation, isentropic FD for
+    homogeneous & two-phase speed of sound, physical bounded-fallback vs
+    baseline `stable_density` (including `C3` 407 K / 100 MPa and `N2` 139 K /
+    100 MPa), certified vapor & liquid `find_extremum` & `density_meta_extrem`
+    (rejecting stalled pressure-cap and supercritical iterates), and exhaustive
+    65-record `MbwrMetadataStatus` audit.
   - PeTS SAFT hooks, de Broglie scaling, capped pair potential, homogeneous &
-    two-phase response/sound isentropic FD, and `fres_vvv` FD.
+    two-phase response/sound isentropic FD, malformed pure-split rejection, and
+    `fres_vvv` FD.
   - Analytic `fres_vvv_tv` and `pressure_tv().d2p_dv2` centered FD verification
     across **27 model/variant configurations** spanning all 13 TV-capable EOS
     families, plus `Error::Unsupported` boundaries for `LeeKesler`,
@@ -154,45 +192,54 @@ Isolated release runs (`[profile.release] lto = "thin", codegen-units = 1`,
 
 | Benchmark | Median (ns) | Min (ns) | Max (ns) | Checksum |
 |---|---:|---:|---:|---:|
-| `direct_cubic_sw_3comp_thermo` | 851.6 | 761.6 | 1007.7 | `1.207645258511e4` |
-| `thermo_model_sw_3comp_thermo` | 1107.1 | 1075.6 | 1183.5 | `1.207645258511e4` |
-| `thermo_model_sw_3comp_pressure_tv_fvvv` | 1776.2 | 1731.3 | 1859.6 | `2.237607331947e6` |
-| `direct_cubic_pt_3comp_thermo` | 652.0 | 605.4 | 749.5 | `1.159309139588e4` |
-| `thermo_model_pt_3comp_thermo` | 1025.5 | 1007.6 | 1185.5 | `1.159309139588e4` |
-| `thermo_model_pt_3comp_pressure_tv_fvvv` | 1596.7 | 1504.2 | 1702.0 | `2.165064150928e6` |
-| `direct_meos_mix_total_tp` | 3666.6 | 3379.7 | 4012.4 | `4.517457878568e6` |
-| `thermo_model_meos_mix_calorics` | 10212.3 | 9970.0 | 11352.1 | `4.517457878568e6` |
-| `direct_meos_mix_fideal_tv` | 802.0 | 796.1 | 822.3 | `-5.008982353185e5` |
-| `thermo_model_meos_mix_fideal_tv` | 899.2 | 754.9 | 939.6 | `-5.008982353185e5` |
-| `mbwr32_c1_tp_flash_and_sound` | 49930.0 | 48762.6 | 51060.1 | `3.836280012865e6` |
-| `mbwr32_c1_ph_flash_2phase` | 738594.6 | 724371.8 | 752486.1 | `3.813573522108e5` |
-| `mbwr32_c1_stable_density_si` | 1028.2 | 916.9 | 1142.3 | `1.199725539331e8` |
-| `pets_dispersion_and_hs_tvn` | 189.0 | 186.9 | 190.5 | `6.634395439810e2` |
-| `pets_2phase_equilibrium_sound` | 19446.9 | 18698.3 | 20110.7 | `1.703371069655e6` |
-| `direct_meos_c3_fres_vvv` | 2541.6 | 2466.5 | 2996.5 | `3.209512234623e-1` |
-| `thermo_model_meos_c3_fres_vvv` | 2588.3 | 2510.6 | 2796.1 | `3.209512234623e-1` |
-| `direct_mbwr32_c1_fres_vvv` | 184.3 | 174.4 | 248.4 | `4.897860737544e0` |
-| `thermo_model_mbwr32_c1_fres_vvv` | 242.8 | 225.7 | 326.2 | `4.897860737544e0` |
-| `direct_pets_fres_vvv` | 95.8 | 91.3 | 103.7 | `4.813891074129e0` |
-| `thermo_model_pets_fres_vvv` | 138.4 | 136.8 | 181.8 | `4.813891074129e0` |
-| `direct_cpa_h2o_c1_fres_vvv` | 2412.3 | 2212.1 | 2537.3 | `3.526208027162e2` |
-| `thermo_model_cpa_h2o_c1_fres_vvv` | 2574.9 | 2313.4 | 2646.4 | `3.526208027162e2` |
-| `direct_pcsaft_h2o_c1_fres_vvv` | 4472.6 | 4070.0 | 4843.6 | `2.733513603483e2` |
-| `thermo_model_pcsaft_h2o_c1_fres_vvv` | 4262.2 | 4193.1 | 4399.4 | `2.733513603483e2` |
-| `direct_saftvrmie_h2o_c1_fres_vvv` | 8728.3 | 7771.7 | 8845.8 | `3.361173018758e2` |
-| `thermo_model_saftvrmie_h2o_c1_fres_vvv` | 8731.0 | 7958.6 | 9419.3 | `3.361173018758e2` |
-| `thermo_model_extcsp_c1_c3_fres_vvv` | 2872.8 | 2692.3 | 2982.5 | `7.765363943514e1` |
-| `thermo_model_ljs_wca_fres_vvv` | 4345.5 | 4083.4 | 4955.6 | `6.307918670443e0` |
-| `thermo_model_ljs_uv_fres_vvv` | 3872.5 | 3665.8 | 4508.8 | `6.799830828742e0` |
+| `direct_cubic_sw_3comp_thermo` | 670.2 | 655.2 | 826.5 | `1.207645258511e4` |
+| `thermo_model_sw_3comp_thermo` | 1086.9 | 1078.2 | 1111.7 | `1.207645258511e4` |
+| `thermo_model_sw_3comp_pressure_tv_fvvv` | 1889.7 | 1718.9 | 2162.1 | `2.237607331947e6` |
+| `direct_cubic_pt_3comp_thermo` | 651.6 | 562.4 | 738.7 | `1.159309139588e4` |
+| `thermo_model_pt_3comp_thermo` | 969.9 | 922.5 | 996.8 | `1.159309139588e4` |
+| `thermo_model_pt_3comp_pressure_tv_fvvv` | 1523.7 | 1473.2 | 1579.8 | `2.165064150928e6` |
+| `direct_meos_mix_total_tp` | 3455.7 | 3088.2 | 3719.5 | `4.517457878568e6` |
+| `thermo_model_meos_mix_calorics` | 6946.3 | 6533.9 | 8061.0 | `4.517457878568e6` |
+| `direct_meos_mix_residual_tp_volume` | 3452.4 | 2844.6 | 3902.6 | `1.069448425732e2` |
+| `thermo_model_meos_mix_volume_scalar` | 2175.8 | 2074.0 | 2217.6 | `1.069448425732e2` |
+| `direct_meos_mix_residual_tp_fugacity` | 2822.9 | 2802.3 | 2997.3 | `3.913144197071e2` |
+| `thermo_model_meos_mix_thermo` | 2283.6 | 2260.3 | 2314.4 | `3.913144197071e2` |
+| `direct_meos_mix_residual_tp_enthalpy` | 3367.4 | 2871.9 | 3767.0 | `8.041638261261e4` |
+| `thermo_model_meos_mix_residual_enthalpy` | 2225.8 | 2183.2 | 2300.5 | `8.041638261261e4` |
+| `direct_meos_mix_fideal_tv` | 773.9 | 722.5 | 976.2 | `-5.008982353185e5` |
+| `thermo_model_meos_mix_fideal_tv` | 779.5 | 763.1 | 823.3 | `-5.008982353185e5` |
+| `mbwr32_c1_tp_flash_and_sound` | 48397.3 | 48198.0 | 51853.3 | `3.836280012865e6` |
+| `mbwr32_c1_ph_flash_2phase` | 733672.7 | 713512.8 | 755163.2 | `3.813573522108e5` |
+| `mbwr32_c1_stable_density_si` | 1042.4 | 978.6 | 1257.6 | `1.199725539331e8` |
+| `pets_dispersion_and_hs_tvn` | 165.6 | 148.3 | 171.1 | `6.634395439810e2` |
+| `pets_2phase_equilibrium_sound` | 19061.4 | 18649.8 | 20593.0 | `1.703371069655e6` |
+| `direct_meos_c3_fres_vvv` | 3233.6 | 2941.3 | 3352.3 | `3.209512234623e-1` |
+| `thermo_model_meos_c3_fres_vvv` | 2546.3 | 2513.7 | 2883.0 | `3.209512234623e-1` |
+| `direct_mbwr32_c1_fres_vvv` | 181.1 | 178.6 | 245.4 | `4.897860737544e0` |
+| `thermo_model_mbwr32_c1_fres_vvv` | 297.6 | 287.4 | 340.7 | `4.897860737544e0` |
+| `direct_pets_fres_vvv` | 113.5 | 110.3 | 130.5 | `4.813891074129e0` |
+| `thermo_model_pets_fres_vvv` | 188.8 | 144.8 | 200.9 | `4.813891074129e0` |
+| `direct_cpa_h2o_c1_fres_vvv` | 3154.0 | 3010.3 | 3384.2 | `3.526208027162e2` |
+| `thermo_model_cpa_h2o_c1_fres_vvv` | 3296.2 | 2445.3 | 3600.5 | `3.526208027162e2` |
+| `direct_pcsaft_h2o_c1_fres_vvv` | 4112.8 | 4051.7 | 4574.8 | `2.733513603483e2` |
+| `thermo_model_pcsaft_h2o_c1_fres_vvv` | 4136.5 | 4074.4 | 4697.7 | `2.733513603483e2` |
+| `direct_saftvrmie_h2o_c1_fres_vvv` | 8255.6 | 8057.8 | 9617.1 | `3.361173018758e2` |
+| `thermo_model_saftvrmie_h2o_c1_fres_vvv` | 8036.3 | 7578.0 | 8463.7 | `3.361173018758e2` |
+| `thermo_model_extcsp_c1_c3_fres_vvv` | 2738.8 | 2547.6 | 3275.3 | `7.765363943514e1` |
+| `thermo_model_ljs_wca_fres_vvv` | 4091.6 | 3923.6 | 4234.8 | `6.307918670443e0` |
+| `thermo_model_ljs_uv_fres_vvv` | 4189.6 | 3812.1 | 4597.2 | `6.799830828742e0` |
 
-All paired direct-vs-facade benchmarks assert bit-identical aggregate checksums
-(and `direct_meos_mix_total_tp` matches `thermo_model_meos_mix_calorics` to
-`< 1e-9` relative while avoiding redundant component density solves, giving a
-~2.8x speedup when multiple total properties are requested together).
+All paired direct-vs-facade benchmarks assert bit-identical or `< 1e-12`
+aggregate checksums. Replacing full `total_tp` dispatch on `ThermoModel`'s
+residual-only and scalar-volume `NIST_MEOS_MIX` routes with selective helpers
+cuts `volume_tp_value` to `2.18 µs` (vs `3.45 µs` via `residual_tp` and
+`3.65–4.15 µs` before selective dispatch), `thermo` to `2.28 µs`, and residual
+`enthalpy` to `2.23 µs`, while multi-property callers invoking `total_tp`
+directly retain a ~2.0x speedup over three separate facade calls.
 
 ### Retained Engine Benchmarks (`cargo bench --bench thermo_model_engine`)
 
 All 15 prior `thermo_model_engine` benchmarks retain bit-identical checksums
-relative to PR 7 (`thermo_model_meos_c3_speed_of_sound_tv` median `1975.4 ns`,
-`thermo_model_srk_2comp_pressure_tv` median `1038.0 ns`,
-`direct_cubic_pr_3comp_volume_scalar` median `300.6 ns`).
+relative to PR 7 (`thermo_model_meos_c3_speed_of_sound_tv` median `1870.2 ns`,
+`thermo_model_srk_2comp_pressure_tv` median `1131.4 ns`,
+`direct_cubic_pr_3comp_volume_scalar` median `312.3 ns`).

@@ -65,6 +65,8 @@ pub enum MbwrDensityPath {
     LegacyTplibFallback,
     /// Metastable spinodal extremum located by `find_extremum` when `meta_extrem` is requested.
     MetaExtremum,
+    /// Mechanically stable root recovered from the bounded equilibrium branch solver.
+    BoundedPhysicalFallback,
 }
 
 /// Result of `mbwr::find_extremum` (`dP/drho = 0` spinodal extremum search).
@@ -616,6 +618,29 @@ impl PreparedMbwrDensity {
         }
     }
 
+    fn is_certified_spinodal(&self, phase: Phase, rho_mol_l: f64, q: [f64; 3]) -> bool {
+        if !rho_mol_l.is_finite()
+            || rho_mol_l <= 0.0
+            || !q[0].is_finite()
+            || !q[1].is_finite()
+            || !q[2].is_finite()
+        {
+            return false;
+        }
+        let curvature_ok = match phase {
+            Phase::Vapor => q[2] < 0.0,
+            Phase::Liquid => q[2] > 0.0,
+            Phase::MinimumGibbs => false,
+        };
+        if !curvature_ok {
+            return false;
+        }
+        let scale = (KR * self.t)
+            .max(q[0].abs() / rho_mol_l)
+            .max(rho_mol_l * q[2].abs());
+        scale.is_finite() && scale > 0.0 && q[1].abs() <= 1.0e-7 * scale
+    }
+
     fn find_extremum_backend(&self, p_in: f64, phase: Phase, rho_init: f64) -> (bool, f64, usize) {
         const MAX_ITER_EXTR: usize = 100;
         let rho_extrem_rel_tol = f64::EPSILON * 1000.0;
@@ -667,7 +692,8 @@ impl PreparedMbwrDensity {
             }
             rho += drho;
             if (drho / rho).abs() < rho_extrem_rel_tol {
-                found_extrem = true;
+                let q_final = self.pressure::<true>(rho);
+                found_extrem = self.is_certified_spinodal(phase, rho, q_final);
                 break;
             } else if n_iter >= MAX_ITER_EXTR
                 || (phase == Phase::Liquid && rho < 0.0)
@@ -678,7 +704,10 @@ impl PreparedMbwrDensity {
                 found_extrem = false;
                 break;
             } else if phase == Phase::Liquid && prho < 0.0 && dpdrho > 0.0 {
-                found_extrem = true;
+                // Only declare a spinodal if the iterate actually satisfies the
+                // conditioned dP/drho = 0 residual and liquid convexity d^2P/drho^2 > 0.
+                let q_final = self.pressure::<true>(rho);
+                found_extrem = self.is_certified_spinodal(phase, rho, q_final);
                 break;
             }
         }
@@ -801,21 +830,124 @@ impl PreparedMbwrDensity {
         })
     }
 
-    /// Physical SI `MBWR_stableDensity`: solves vapor and liquid roots via
-    /// `MBWR_density` and compares physical SI residual Gibbs energy
-    /// `G^res(T, P, V = 1/rho_SI, n = 1)`.
+    fn is_valid_physical_root(d: &MbwrDensityIteration) -> bool {
+        d.density.is_finite()
+            && d.density > 0.0
+            && d.pressure.is_finite()
+            && d.pressure_density_derivative.is_finite()
+            && d.relative_pressure_error.is_finite()
+            && d.pressure_converged
+            && d.mechanically_stable
+    }
+
+    fn physical_iteration_from_density(
+        &self,
+        p: f64,
+        density_si: f64,
+        phase: Phase,
+        path: MbwrDensityPath,
+    ) -> Option<MbwrDensityIteration> {
+        if !density_si.is_finite() || density_si <= 0.0 {
+            return None;
+        }
+        let q = self.pressure::<false>(density_si * 1e-3);
+        let relative = (q[0] - p) / p;
+        let dp_drho_si = q[1] * 1e-3;
+        let iter = MbwrDensityIteration {
+            density: density_si,
+            phase,
+            pressure: q[0],
+            pressure_density_derivative: dp_drho_si,
+            relative_pressure_error: relative,
+            pressure_converged: relative.abs() <= P_EPS,
+            mechanically_stable: density_si > 0.0 && q[1] >= 0.0,
+            path,
+        };
+        Self::is_valid_physical_root(&iter).then_some(iter)
+    }
+
+    /// Physical SI `MBWR_stableDensity`: selects the lowest physical SI residual
+    /// Gibbs energy `G^res(T, P, V = 1/rho_SI, n = 1)` among positive,
+    /// pressure-closing, mechanically stable roots.
+    ///
+    /// Legacy vapor/liquid seeds are filtered for positivity, pressure closure,
+    /// and mechanical stability before comparison. Whenever either seed fails
+    /// those checks, the bounded physical equilibrium solver is queried so
+    /// unstable or unclosed legacy iterates are never returned as physical roots.
     pub fn stable_density(&self, p: f64, model: &Mbwr) -> Result<MbwrDensityIteration> {
-        let vap = self.density(p, Phase::Vapor)?;
-        if vap.phase == Phase::Liquid {
-            return Ok(vap);
+        positive(p, "pressure")?;
+        let vap = self
+            .density(p, Phase::Vapor)
+            .ok()
+            .filter(Self::is_valid_physical_root);
+        let liq = self
+            .density(p, Phase::Liquid)
+            .ok()
+            .filter(Self::is_valid_physical_root);
+
+        if let (Some(v), Some(l)) = (vap, liq) {
+            if (v.density - l.density).abs() <= 1e-12 * v.density.max(l.density) {
+                return Ok(l);
+            }
+            let g_vap = self.mbwr_gres(model, p, 1.0 / v.density, false)?;
+            let g_liq = self.mbwr_gres(model, p, 1.0 / l.density, false)?;
+            return Ok(if g_vap < g_liq { v } else { l });
         }
-        let liq = self.density(p, Phase::Liquid)?;
-        if (vap.density - liq.density).abs() <= 1e-12 * vap.density.max(liq.density) {
-            return Ok(liq);
+
+        // At least one legacy seed was invalid, unclosed, or mechanically unstable:
+        // collect all stable roots from the bounded physical equilibrium solver.
+        let mut candidates: Vec<MbwrDensityIteration> = Vec::with_capacity(4);
+        if let Some(v) = vap {
+            candidates.push(v);
         }
-        let g_vap = self.mbwr_gres(model, p, 1.0 / vap.density, false)?;
-        let g_liq = self.mbwr_gres(model, p, 1.0 / liq.density, false)?;
-        if g_vap < g_liq { Ok(vap) } else { Ok(liq) }
+        if let Some(l) = liq {
+            candidates.push(l);
+        }
+        let rhoc = self.critical.critical_density;
+        for &mult in &[4.5_f64, 6.0, 8.0] {
+            let max_rho = mult * rhoc;
+            if let Ok(eq) = model.prepare_equilibrium(self.t, max_rho)
+                && let Ok(roots) = eq.densities(p)
+            {
+                let multi = roots.len() > 1;
+                for (idx, &rho_si) in roots.iter().enumerate() {
+                    let phase = if multi {
+                        if idx == 0 {
+                            Phase::Vapor
+                        } else {
+                            Phase::Liquid
+                        }
+                    } else if rho_si >= rhoc {
+                        Phase::Liquid
+                    } else {
+                        Phase::Vapor
+                    };
+                    if let Some(cand) = self.physical_iteration_from_density(
+                        p,
+                        rho_si,
+                        phase,
+                        MbwrDensityPath::BoundedPhysicalFallback,
+                    ) && !candidates.iter().any(|c| {
+                        (c.density - cand.density).abs() <= 1e-12 * c.density.max(cand.density)
+                    }) {
+                        candidates.push(cand);
+                    }
+                }
+                if !candidates.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let mut best: Option<(f64, MbwrDensityIteration)> = None;
+        for cand in candidates {
+            if let Ok(g) = self.mbwr_gres(model, p, 1.0 / cand.density, false)
+                && best.is_none_or(|(gb, _)| g < gb)
+            {
+                best = Some((g, cand));
+            }
+        }
+        best.map(|(_, cand)| cand).ok_or(Error::NoPhysicalRoot)
     }
 
     /// Exact-source `MBWR_stableDensity` compatibility (`src/mbwr_additional.f90:215-242`).

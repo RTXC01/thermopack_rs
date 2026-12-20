@@ -2749,10 +2749,7 @@ impl ThermoModel {
                     prep.volume(p, phase)
                 }
             }
-            ThermoEos::MultiparameterIdealMixture(m) => {
-                let state = m.total_tp(t, p, ze, phase)?;
-                Ok(state.volume)
-            }
+            ThermoEos::MultiparameterIdealMixture(m) => m.molar_volume_tp(t, p, ze, phase),
             ThermoEos::Mbwr(m) => {
                 let params = m.mbwr().source_density_parameters()?;
                 let prep = m.mbwr().prepare_baseline_density(t, params)?;
@@ -2892,14 +2889,16 @@ impl ThermoModel {
                         "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.total_tp(t, p, x, phase)?;
+                let nc = x.len();
+                let (ln_phi, dlnphi_dt, dlnphi_dp, volume, phase_found) =
+                    m.fugacity_tp(t, p, x, phase)?;
                 Ok(TpFugacityResult {
-                    ln_phi: st.ln_fugacity_coefficients,
-                    dlnphi_dt: st.ln_fugacity_coefficients_dt,
-                    dlnphi_dp: st.ln_fugacity_coefficients_dp,
-                    dlnphi_dn: st.ln_fugacity_coefficients_dn,
-                    volume: st.volume,
-                    phase_found: PhaseFlag::from(st.phase_found),
+                    ln_phi,
+                    dlnphi_dt,
+                    dlnphi_dp,
+                    dlnphi_dn: vec![0.0; nc * nc],
+                    volume,
+                    phase_found: PhaseFlag::from(phase_found),
                 })
             }
             ThermoEos::Cubic(cubic) if self.apparent.is_none() => {
@@ -3029,13 +3028,8 @@ impl ThermoModel {
                 })
             }
             ThermoEos::MultiparameterIdealMixture(m) => {
-                let st = m.total_tp(t, p, ze, phase)?;
-                Ok(TpScalar {
-                    value: st.compressibility_factor,
-                    dt: st.compressibility_factor_dt,
-                    dp: st.compressibility_factor_dp,
-                    dn: st.compressibility_factor_dn,
-                })
+                let (value, dt, dp, dn) = m.zfac_tp(t, p, ze, phase)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             ThermoEos::Cubic(cubic) => {
                 let state = cubic.prepare(t, ze)?;
@@ -3168,22 +3162,8 @@ impl ThermoModel {
                         "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.total_tp(t, p, &xx, phase)?;
-                if residual {
-                    Ok(TpScalar {
-                        value: st.residual_enthalpy,
-                        dt: st.residual_enthalpy_dt,
-                        dp: st.residual_enthalpy_dp,
-                        dn: st.residual_enthalpy_dn,
-                    })
-                } else {
-                    Ok(TpScalar {
-                        value: st.enthalpy,
-                        dt: st.enthalpy_dt,
-                        dp: st.enthalpy_dp,
-                        dn: st.enthalpy_dn,
-                    })
-                }
+                let (value, dt, dp, dn) = m.enthalpy_tp(t, p, &xx, phase, residual)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             ThermoEos::Ideal(_) => {
                 if residual {
@@ -3294,22 +3274,8 @@ impl ThermoModel {
                         "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.total_tp(t, p, &xx, phase)?;
-                if residual {
-                    Ok(TpScalar {
-                        value: st.residual_entropy,
-                        dt: st.residual_entropy_dt,
-                        dp: st.residual_entropy_dp,
-                        dn: st.residual_entropy_dn,
-                    })
-                } else {
-                    Ok(TpScalar {
-                        value: st.entropy,
-                        dt: st.entropy_dt,
-                        dp: st.entropy_dp,
-                        dn: st.entropy_dn,
-                    })
-                }
+                let (value, dt, dp, dn) = m.entropy_tp(t, p, &xx, phase, residual)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             ThermoEos::Ideal(_) => {
                 if residual {
@@ -3458,22 +3424,8 @@ impl ThermoModel {
                         "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.total_tp(t, p, &xx, phase)?;
-                if residual {
-                    Ok(TpScalar {
-                        value: st.residual_gibbs_energy,
-                        dt: st.residual_gibbs_energy_dt,
-                        dp: st.residual_gibbs_energy_dp,
-                        dn: st.residual_gibbs_energy_dn,
-                    })
-                } else {
-                    Ok(TpScalar {
-                        value: st.gibbs_energy,
-                        dt: st.gibbs_energy_dt,
-                        dp: st.gibbs_energy_dp,
-                        dn: st.chemical_potentials,
-                    })
-                }
+                let (value, dt, dp, dn) = m.gibbs_tp(t, p, &xx, phase, residual)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             _ => {
                 let ne = self.apparent_to_real_moles(&xx)?;

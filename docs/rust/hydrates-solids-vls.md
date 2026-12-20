@@ -135,7 +135,22 @@ source parity (especially where upstream Fortran has defects):
 - **Solid EOS species**: `H2O` (ice Ih via `SolidWater`, `0 < T <= 500 K`, `-1 MPa <= P <= 1000 MPa` in the underlying IAPWS-06 correlation) and `CO2` (dry ice via `SolidCo2`, Trusler 2011 polynomial below the CO2 critical region). Multiple solids (`CO2` and `H2O`) may be registered on a `SolidEos` instance for per-solid properties and single-solid-at-a-time `vls_tp_flash` selection; simultaneous precipitation of two distinct solid species at a single `(T, P, z)` returns `Error::Unsupported`.
 - **Hydrate structure & guests**: Structure I (`sI`) clathrate hydrate only (matching `src/hydrate.f90`), requiring `H2O` in the mixture. The 7 shipped Kihara records in `KIHARA_DATABASE` cover **`CO2` and `C1`** (5 records for `CO2`, 2 for `C1`); other species (`N2`, `O2`, `AR`, `H2S`, etc.) receive zero Langmuir constants with the shipped parameter table.
 - **Multi-phase hydrate appearance curves**: `HydrateModel<Cubic>::map_hydrate_appearance_curve` maps single-phase and two-phase fluid + hydrate appearance segments (including trace-water mixtures crossing the host-fluid condensation envelope via Gibbs stability + minimum-Gibbs phase-jump detection). Live `HYDRATE_MAP` qualification checks the 4 endpoint coordinates `(T_lo, P_lo, T_hi, P_hi)` for one `CO2,H2O` curve. Three-phase `L1+L2+V` fluid-envelope tracing (`multi_phase_envelope_tv`) is not yet ported; the standalone 3-phase hydrate Newton and extrapolation primitives (`hyd_threeph_fun_newton_tv`, `hyd_threeph_diff_newton_tv`, `newton_three_phase_fluid_hydrate_curve`, `hyd_threeph_newton_tv_extrapolate`) are implemented and finite-difference verified.
-- **VLS flash scope & numerical resolution limits**: `SolidEos::vls_tp_flash` supports `Cubic` fluid models across single-phase fluid, pure solid, two-phase `S+V`/`S+L` (targeting `< 1e-11` fugacity residual, with `< 1e-10` acceptance on machine-precision bracket collapse), and three-phase `V+L+S` (using conditioned positive lever-rule thresholds `> 64 * f64::EPSILON * scale` rather than a fixed absolute fraction floor, rejecting pure floating-point roundoff on exact 2-phase edges). For ultra-trace binary feeds where `z_non_s < 0.5 * f64::EPSILON` (e.g., `z_N2 = 1e-17`), `feed[is] = 1 - z_non_s` and `beta_s = 1 - beta_f` necessarily round to `1.0` in IEEE-754 `f64`, while the fluid fraction `beta_f = q_non_s / (1 - u)` and relative trace-component inventory `beta_f * y_non_s / q_non_s` remain accurate to machine precision above underflow. For `Cpa`, pure-component / single-active-component feeds resolve directly under CPA (vapor, liquid, or solid); multicomponent `Cpa` flashes return explicit `Error::Unsupported` until general CPA mixture VLE stability/flash support is implemented.
+- **VLS flash scope and numerical resolution.** `SolidEos::vls_tp_flash` supports
+  `Cubic` single-phase fluid, pure solid, `S+V`, `S+L`, and `V+L+S`. The
+  `S+fluid` solver targets a fugacity residual below `1e-11` and accepts below
+  `1e-10` when the bracket collapses at machine precision. Near phase
+  disappearance, the `-1e-7` fluid tangent-plane and solid chemical-potential
+  tolerances can accept fewer phases before a three-phase lever-rule solve runs.
+  When the lever rule runs, it requires fractions above a conditioned threshold
+  of `64 * f64::EPSILON * scale` to distinguish a positive phase from roundoff.
+  For binary trace feeds, `1 - z_non_s` and `1 - beta_f` round to `1.0`
+  independently when the respective subtrahend is at or below the IEEE-754
+  round-to-nearest midpoint `f64::EPSILON / 4`. At `z_N2 = 1e-17`, the computed
+  fluid fraction and composition still preserve the nitrogen inventory to
+  machine precision. For `Cpa`, single-active-component feeds resolve directly
+  under CPA to vapor, liquid, or solid. Multicomponent `Cpa` flashes return
+  `Error::Unsupported` until general CPA mixture VLE stability and flash support
+  is implemented.
 
 ## Release Benchmark Baselines
 

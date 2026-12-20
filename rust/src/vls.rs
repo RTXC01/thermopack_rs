@@ -636,10 +636,12 @@ impl<M: FluidSolidModel> SolidEos<M> {
     ///
     /// Evaluates every registered solid in [`SolidEos::solid_components`] present in
     /// the feed, checks solid stability against the equilibrium fluid assemblage,
-    /// verifies fluid phase stability of every returned `S + fluid` or `V + L + S`
-    /// candidate, and returns the lowest-Gibbs verified stable equilibrium (or an
+    /// screens every returned `S + fluid` or `V + L + S` candidate for fluid phase
+    /// stability, and returns the lowest-Gibbs candidate that passes (or an
     /// explicit error if no stable candidate converges or if simultaneous
     /// precipitation of multiple distinct solid species is required).
+    /// Near phase disappearance, stability tolerances can accept a state with
+    /// fewer phases before a candidate reaches the three-phase lever rule.
     pub fn vls_tp_flash(
         &self,
         temperature: f64,
@@ -897,8 +899,8 @@ impl<M: FluidSolidModel> SolidEos<M> {
             None,
         ) {
             Ok(res) => return Ok(res),
-            Err(Error::Unsupported(msg)) => return Err(Error::Unsupported(msg)),
-            Err(_) => {}
+            Err(Error::NotConverged(_)) => {}
+            Err(err) => return Err(err),
         }
 
         // Solid solves on the initially flagged solids did not close: check whether
@@ -1019,7 +1021,7 @@ impl<M: FluidSolidModel> SolidEos<M> {
         let mut multi_solid_required = false;
 
         for (is, ln_fugs) in solid_candidates {
-            if let Ok((g_cand, phases_cand, resid_cand)) = self.solve_single_solid_vls(
+            let (g_cand, phases_cand, resid_cand) = match self.solve_single_solid_vls(
                 temperature,
                 pressure,
                 &feed,
@@ -1028,22 +1030,25 @@ impl<M: FluidSolidModel> SolidEos<M> {
                 fluid_flash,
                 extra_trial,
             ) {
-                if self.other_registered_solid_forming(
-                    temperature,
-                    pressure,
-                    &feed,
-                    is,
-                    &phases_cand,
-                )? {
-                    multi_solid_required = true;
-                    continue;
-                }
-                let better = best_stable
-                    .as_ref()
-                    .is_none_or(|(best_g, ..)| g_cand < *best_g);
-                if better {
-                    best_stable = Some((g_cand, phases_cand, resid_cand));
-                }
+                Ok(candidate) => candidate,
+                Err(Error::NotConverged(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            if self.other_registered_solid_forming(
+                temperature,
+                pressure,
+                &feed,
+                is,
+                &phases_cand,
+            )? {
+                multi_solid_required = true;
+                continue;
+            }
+            let better = best_stable
+                .as_ref()
+                .is_none_or(|(best_g, ..)| g_cand < *best_g);
+            if better {
+                best_stable = Some((g_cand, phases_cand, resid_cand));
             }
         }
 
@@ -1782,11 +1787,19 @@ impl<M: FluidSolidModel> SolidEos<M> {
 
         // 3. Convex 1D equilibrium-fluid fallback in well-scaled `u = z*[is]` coordinates
         // when direct solves did not yet produce a certified stable assemblage.
-        if stable_candidates.is_empty()
-            && let Ok(cand) =
-                self.solve_convex_equilibrium_vls(temperature, pressure, feed, is, q_non_s, ln_fugs)
-        {
-            stable_candidates.push(cand);
+        if stable_candidates.is_empty() {
+            match self.solve_convex_equilibrium_vls(
+                temperature,
+                pressure,
+                feed,
+                is,
+                q_non_s,
+                ln_fugs,
+            ) {
+                Ok(candidate) => return Ok(candidate),
+                Err(Error::NotConverged(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
 
         stable_candidates

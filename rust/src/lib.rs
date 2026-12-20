@@ -85,6 +85,8 @@ pub mod flash;
 pub mod fmt;
 pub mod hardsphere_wca;
 pub mod helmholtz;
+pub mod hydrate;
+pub mod hydrate_curves;
 mod hydrogen;
 pub mod hyperdual;
 pub mod ideal;
@@ -120,12 +122,14 @@ pub mod solid_co2;
 pub mod solid_data;
 pub mod solid_saturation;
 pub mod solid_water;
+pub mod solideos;
 pub mod spinodal;
 pub mod spinodal_properties;
 pub mod translation;
 pub mod tuning;
 pub mod unifac;
 pub mod unifac_data;
+pub mod vls;
 pub mod wong_sandler;
 
 pub use alpha::{Alpha, AlphaCorrelation, AlphaValue};
@@ -163,6 +167,14 @@ pub use flash::{
 };
 pub use hardsphere_wca::{CavityDistribution, CavityEtaDerivatives};
 pub use helmholtz::{DensityHelmholtz, PureHelmholtz, PurePressure};
+pub use hydrate::{
+    HydrateFugacityTvn, HydrateModel, KiharaCellParam, KiharaParams, KiharaRecord,
+    WaterFugacityResult,
+};
+pub use hydrate_curves::{
+    HydrateAppearanceCurve, HydrateCurvePoint, SinglePhaseHydratePoint, SinglePhaseHydrateSpec,
+    ThreePhaseHydratePoint, ThreePhaseHydrateSpec, TwoPhaseHydratePoint, TwoPhaseHydrateSpec,
+};
 pub use ideal::{EntropyReference, IdealGas, IdealProperties};
 pub use lee_kesler::{
     BwrCoeffs, BwrCoeffsDiff1, BwrCoeffsDiff2, LeeKesler, LeeKeslerDerivatives,
@@ -220,13 +232,27 @@ pub use solid_co2::SolidCo2;
 pub use solid_data::{
     SolidCorrelation, lookup_melting_correlation, lookup_sublimation_correlation,
 };
+pub use solid_saturation::{
+    SingleCompSolidEnvelope, SolidEnvelope, SolidEnvelopePoint, SolidExtrapolation,
+    SolidFluidResidual, SolidFluidSingleCompResult, SolidGibbs, SolidSaturation,
+    SolidSaturationSpecification, ThreePhaseCriticalPoint, ThreePhaseLinePoint, ThreePhaseMode,
+    ThreePhaseSpec, ThreePhaseState, TripleAreaEdge, TripleLineDifferentials,
+};
 pub use solid_water::{PreparedSolidWater, SolidWater, SolidWaterGibbs, SolidWaterState};
+pub use solideos::{
+    FluidSolidModel, SolidEos, SolidFugacity, SolidProperty, TpFugacity, TpProperty, TvnThermo,
+    solid_water_with_fluid_reference,
+};
 pub use translation::{TranslationKind, TranslationValue, VolumeTranslation};
 pub use tuning::{HvPairParams, VolumeShiftParams, WsPairParams};
 pub use unifac::{Unifac, UnifacExcessGibbs, UnifacVariant};
 pub use unifac_data::{
     UnifacComponent, UnifacInteraction, UnifacSubGroup, lookup_unifac_component,
     lookup_unifac_interaction,
+};
+pub use vls::{
+    PhaseComposition, VlsFlashResult, VlsPhase, VlsPropertyResult, VlsState, VlsThermoResult,
+    VlwsPhaseInput,
 };
 
 /// Gas constant [J/(mol K)], using the exact expression from ThermoPack.

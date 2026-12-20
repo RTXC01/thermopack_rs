@@ -217,6 +217,11 @@ name = "cpa"
 path = "rust/benches/cpa.rs"
 harness = false
 
+[[bench]]
+name = "hydrates_solids_vls"
+path = "rust/benches/hydrates_solids_vls.rs"
+harness = false
+
 [lints.rust]
 unsafe_code = "forbid"
 

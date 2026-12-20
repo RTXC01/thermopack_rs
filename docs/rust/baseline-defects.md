@@ -711,3 +711,75 @@ Defects 1–6 are verified live against `.reference/thermopack.dll` in
 self-tests under `python` and `python -O`), and defects 2, 4, 7, and 8 are
 independently qualified in `tests/cpa_cubic_tuning.rs`. See
 [cpa-cubic-tuning.md](cpa-cubic-tuning.md).
+
+## Coupled solids, solid saturation, hydrates, and hydrate curves upstream defects
+
+Twelve upstream defects affect `src/solideos.f90`, `src/solid_saturation.f90`,
+`src/hydrate.f90`, `src/hydrate_curves.f90`, and `src/quadratures.f90`:
+
+1. `src/solideos.f90` (`solid_enthalpy` for `H2O`): delegates `dhdt` to
+   `sh2o_heat_capacity`, which multiplies molar `Cp` by the `H2O` molar mass
+   (`0.01801528 kg/mol`) a second time (same underlying bug documented under
+   *Ice Ih heat-capacity mass conversion* above). Native `SolidEos::solid_enthalpy`
+   and `vls_enthalpy` return physical `Cp`, while `solid_enthalpy_baseline` and
+   `vls_enthalpy_baseline` preserve the source value.
+2. `src/solid_saturation.f90:88` (`satSolid`): divides `dZdbs(is)` by
+   `(1.0 - betaSol)` but omits the `/(1.0 - betaSol)` scaling for all non-solid
+   components `j /= is`. Native `SolidEos::sat_solid` returns exact
+   `df_dbeta_sol` (verified by centered finite differences) and exposes
+   `baseline_df_dbeta_sol`.
+3. `src/solid_saturation.f90:1622` (`solidFluidEqSingleComp`): writes
+   `X(1) = log(p)` instead of `XX(1) = log(p)` in the `specification == specT`
+   branch, leaving the solver variable `XX(1)` uninitialized. Native
+   `SolidEos::solid_fluid_eq_single_comp` solves both `FixedPressure` and
+   `FixedTemperature` cleanly (verified by `P <-> T` round-trip closure).
+4. `src/solid_saturation.f90:1972` (`isCriticalThreePhase`): inverts the error
+   check (`if (ierr /= 0)`), overwriting `(t, p, betaSol)` on solver failure
+   and returning `-1` on success. Native `SolidEos::is_critical_three_phase`
+   updates the state on convergence.
+5. `src/solid_saturation.f90:1485` (`solveForZeroBeta`): assigns uninitialized
+   local `betaSol` instead of argument `betaSolFix` into `param(2*nc+3)`.
+   Native `SolidEos::solve_for_zero_beta` passes `beta_sol_fix` directly.
+6. `src/hydrate.f90:681` (`fugacity` / `fugacity_water_in_hydrate_TPx`):
+   computes `exp(lnphi + log(P))` without multiplying by mole fraction `x(i)`,
+   disagreeing with `fugacity_water_in_hydrate_TVn` on mixtures. Native
+   `HydrateModel::fugacity_water_in_hydrate_tpx` uses physical `x_i * phi_i * P`
+   (matching `fugacity_water_in_hydrate_tvn` on both `Cubic` and `Cpa`), while
+   `baseline_fugacity_water_in_hydrate_tpx` preserves the source formula.
+7. `src/hydrate.f90:399-400` (`set_kihara_potential_parameters`): calls
+   `string_match_val("DEFAULT", ...)` without testing `if (ref_match)` before
+   setting `ki = i`, so an unmatched `param_ref` falls back to the last entry
+   (`AVALONITIS`) instead of `"DEFAULT"` (`KALORAZI`) — and for `CO2` even
+   aborts in `calc_zero_kihara_integrand`. Native `lookup_kihara_params` falls
+   back deterministically to `"DEFAULT"`.
+8. `src/hydrate.f90:840` (`poynting_water_ice`): `exp_pdiff_T` omits the
+   `vi_T` and `P_sat_T` terms in `d/dT[(P - P_sat) * v_i / (R * T)]`. Native
+   `HydrateModel::poynting_water_ice` computes exact `df_dt` (verified by
+   centered finite differences) and exposes `baseline_df_dt`.
+9. `src/hydrate.f90:853` (`pure_water_melting_temperature`) and
+   `src/hydrate.f90:946` (`fugacity_empty_hydrate`): `ierr` is `intent(out)`
+   and never assigned in `pure_water_melting_temperature`, and
+   `fugacity_empty_hydrate` writes optional `fug_wb_T`/`fug_wb_P` without
+   `present(...)` guards while switching on `T < Ttriple` rather than `phase_w`.
+10. `src/hydrate_curves.f90:2420` (`hyd_threeph_diff_newton_tv`): computes row
+    `2*nc+2` column `2*nc+6` as `sum(dWdbetaW - dXdbetaW)` instead of
+    `sum(dYdbetaW - dXdbetaW)`. Native `hyd_threeph_diff_newton_tv` uses
+    `dY - dX` (verified by centered finite differences).
+11. `src/hydrate_curves.f90:2703` (`limit_threeph_dx_line`) and
+    `src/hydrate_curves.f90:187` (`map_hydrate_appearance_curve`):
+    `limit_threeph_dx_line` omits the minus sign on `scaling = -xx(2*nc+7)/dxx(2*nc+7)`,
+    and `map_hydrate_appearance_curve` reads optional `print_to_file` without
+    `present(...)` while allocating ~6.4 MB of automatic arrays on the stack
+    (requiring `-Wl,--stack,33554432` on Windows MinGW).
+12. `src/quadratures.f90:852` (`integrate_with_differential`): computes
+    `r_2_diff = 0.5*(a_diff - b_diff)` with a flipped sign; the discrepancy
+    vanishes for Kihara because `f(r0) ≈ tiny(1.0)`. Native `hydrate.rs` uses
+    the exact sign in its allocation-free 61-point Gauss–Kronrod integrator,
+    while `rust/src/quadrature.rs` remains untouched to preserve existing
+    quadrature parity.
+
+Defects 1, 3, 6, 7, and 8 are verified live against `.reference/thermopack.dll`
+in `tools/rust_port/validate_hydrates_solids_vls.py` (with negative-case parser
+self-tests under `python` and `python -O`), and defects 1–11 are independently
+qualified in `tests/hydrates_solids_vls.rs`. See
+[hydrates-solids-vls.md](hydrates-solids-vls.md).

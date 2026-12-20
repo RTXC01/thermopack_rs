@@ -17,7 +17,9 @@
 //! ```
 use super::*;
 use crate::caloric::{Mode, solve_scalar};
-use crate::{CaloricFlashOptions, EquilibriumProperties, FlashPhase, FlashResult, Phase};
+use crate::{
+    CaloricFlashOptions, EquilibriumProperties, FlashPhase, FlashResult, Phase, Saturation,
+};
 
 #[path = "pets_isochoric.rs"]
 mod isochoric;
@@ -80,6 +82,29 @@ fn properties(v: f64, state: PetsTvProperties) -> EquilibriumProperties {
     }
 }
 
+impl PetsEquilibrium<'_> {
+    pub(super) fn validated_flash_saturation(&self, flash: &FlashResult) -> Result<Saturation> {
+        let beta = flash.vapor_fraction;
+        if !(0. ..=1.).contains(&beta)
+            || !flash.liquid_fraction.is_finite()
+            || (flash.liquid_fraction + beta - 1.).abs() > 1e-12
+            || flash.liquid != [1.]
+            || flash.vapor != [1.]
+        {
+            return Err(Error::InvalidInput(
+                "physical pure two-phase amounts required",
+            ));
+        }
+        let sat = self.saturation_pressure()?;
+        if (flash.pressure - sat.pressure).abs() > 1e-8 * flash.pressure {
+            return Err(Error::InvalidInput(
+                "pure split is off the coexistence curve",
+            ));
+        }
+        Ok(sat)
+    }
+}
+
 impl Pets {
     /// Minimum-Gibbs homogeneous pure-fluid state. TP alone does not determine
     /// vapor quality at coexistence; use `saturated_flash` to specify quality.
@@ -122,24 +147,8 @@ impl Pets {
             let v = eq.volume(p, Phase::MinimumGibbs)?;
             return Ok(properties(v, self.caloric_tv(t, v, 1.)?));
         }
+        let sat = eq.validated_flash_saturation(flash)?;
         let beta = flash.vapor_fraction;
-        if !beta.is_finite()
-            || !(0. ..=1.).contains(&beta)
-            || !flash.liquid_fraction.is_finite()
-            || (flash.liquid_fraction + beta - 1.).abs() > 1e-12
-            || flash.liquid != [1.]
-            || flash.vapor != [1.]
-        {
-            return Err(Error::InvalidInput(
-                "physical pure two-phase amounts required",
-            ));
-        }
-        let sat = eq.saturation_pressure()?;
-        if (p - sat.pressure).abs() > 1e-8 * p {
-            return Err(Error::InvalidInput(
-                "pure split is off the coexistence curve",
-            ));
-        }
         let l = self.caloric_tv(t, sat.liquid_volume, 1.)?;
         let v = self.caloric_tv(t, sat.vapor_volume, 1.)?;
         let weighted = |l, v| (1. - beta) * l + beta * v;

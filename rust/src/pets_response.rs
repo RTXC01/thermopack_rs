@@ -10,7 +10,7 @@ impl Pets {
         validate_flash(flash)?;
         let eq = self.prepare_equilibrium(flash.temperature)?;
         if flash.phase == FlashPhase::TwoPhase {
-            validate_coexistence(eq.saturation_pressure()?, flash)?;
+            eq.validated_flash_saturation(flash)?;
             return Ok(None);
         }
         let v = homogeneous_volume(&eq, flash)?;
@@ -46,8 +46,7 @@ impl Pets {
             let v = homogeneous_volume(&eq, flash)?;
             return prep.speed_of_sound_tv(v, 1.0);
         }
-        let sat = eq.saturation_pressure()?;
-        validate_coexistence(sat, flash)?;
+        let sat = eq.validated_flash_saturation(flash)?;
         coexistence_sound(&prep, sat, flash.vapor_fraction, mass)
     }
 
@@ -63,8 +62,7 @@ impl Pets {
             let v = homogeneous_volume(&eq, flash)?;
             return prep.baseline_speed_of_sound_tv(v, 1.0);
         }
-        let sat = eq.saturation_pressure()?;
-        validate_coexistence(sat, flash)?;
+        eq.validated_flash_saturation(flash)?;
         let vl = prep
             .baseline_volume_iteration(flash.pressure, Phase::Liquid)?
             .volume;
@@ -212,21 +210,5 @@ fn validate_flash(flash: &FlashResult) -> Result<()> {
     }
     positive(flash.temperature, "temperature")?;
     positive(flash.pressure, "pressure")?;
-    Ok(())
-}
-
-fn validate_coexistence(sat: Saturation, flash: &FlashResult) -> Result<()> {
-    if !flash.vapor_fraction.is_finite()
-        || !flash.liquid_fraction.is_finite()
-        || !(0.0..=1.0).contains(&flash.vapor_fraction)
-        || (flash.vapor_fraction + flash.liquid_fraction - 1.0).abs() > 1e-9
-    {
-        return Err(Error::InvalidInput("invalid two-phase fractions"));
-    }
-    if (flash.pressure - sat.pressure).abs() > 1e-6 * sat.pressure.max(1.0) {
-        return Err(Error::InvalidInput(
-            "two-phase flash is not on the PeTS coexistence curve",
-        ));
-    }
     Ok(())
 }

@@ -238,16 +238,22 @@ def verify_defect_mbwr_stable_density(stdout):
     if not all(math.isfinite(x) for x in vals):
         raise RuntimeError("Non-finite DEFECT_MBWR_STABLE_DENSITY values")
     rho_stab, rho_l, rho_v, g_bug_l, g_bug_v, g_si_l, g_si_v = vals
+    if not 0.0 < rho_v < rho_l:
+        raise RuntimeError(f"Expected distinct positive liquid and vapor roots, got {(rho_l, rho_v)}")
     # At T=150 K, P=1 MPa for C1, P < Psat (~1.04 MPa), so physical SI Gibbs favors vapor,
     # whereas passing V=1/rho_mol_L into MBWR_Gres (1000x volume bug) corrupts Gres by ~R*T*ln(1000).
     if abs(g_bug_l - g_si_l) < 10.0 or abs(g_bug_v - g_si_v) < 10.0:
         raise RuntimeError(
             f"Expected factor-1000 volume unit shift in MBWR_Gres: bug={(g_bug_l, g_bug_v)}, si={(g_si_l, g_si_v)}"
         )
-    expected_bug_rho = rho_l if g_bug_l < g_bug_v else rho_v
-    if abs(rho_stab - expected_bug_rho) > 1.0e-10 * max(1.0, abs(expected_bug_rho)):
+    if not (g_bug_l < g_bug_v and g_si_v < g_si_l):
         raise RuntimeError(
-            f"MBWR_stableDensity ({rho_stab}) did not match bugged Gres selection ({expected_bug_rho})"
+            f"Expected source Gibbs to favor liquid and SI Gibbs to favor vapor, "
+            f"got source={(g_bug_l, g_bug_v)}, SI={(g_si_l, g_si_v)}"
+        )
+    if abs(rho_stab - rho_l) > 1.0e-10 * max(1.0, rho_l):
+        raise RuntimeError(
+            f"MBWR_stableDensity ({rho_stab}) did not match the source liquid selection ({rho_l})"
         )
 
 
@@ -367,6 +373,8 @@ def self_test():
     must_reject(verify_defect_mbwr_stable_density, "DEFECT_MBWR_STABLE_DENSITY 0.9 22.0 0.9 -500.0 -100.0 -10.0 -20.0\n")
     must_reject(verify_defect_mbwr_stable_density, "DEFECT_MBWR_STABLE_DENSITY 22.0 22.0 0.9 -10.0 -20.0 -10.0 -20.0\n")
     must_reject(verify_defect_mbwr_stable_density, "DEFECT_MBWR_STABLE_DENSITY nan 22.0 0.9 -500.0 -100.0 -10.0 -20.0\n")
+    must_reject(verify_defect_mbwr_stable_density, "DEFECT_MBWR_STABLE_DENSITY 22.0 22.0 22.0 -501.0 -500.0 -10.0 -10.0\n")
+    must_reject(verify_defect_mbwr_stable_density, "DEFECT_MBWR_STABLE_DENSITY 22.0 22.0 0.9 -500.0 -100.0 -20.0 -10.0\n")
 
     verify_defect_mbwr_meta_extrem("DEFECT_MBWR_META_EXTREM 2.8 -1.0 1\n")
     must_reject(verify_defect_mbwr_meta_extrem, "DEFECT_MBWR_META_EXTREM 2.8 2.8 1\n")

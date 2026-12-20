@@ -1593,6 +1593,41 @@ fn mbwr_completion_flashes_response_sound_density_and_legacy_metadata() {
 }
 
 #[test]
+fn pets_response_and_sound_reject_inconsistent_pure_splits() {
+    let pets = Pets::new().unwrap();
+    let endpoint = pets.saturated_flash(115.0, 0.0).unwrap();
+    assert!(pets.equilibrium_response(&endpoint).unwrap().is_none());
+    assert!(pets.equilibrium_speed_of_sound(&endpoint).unwrap() > 0.0);
+    assert!(pets.baseline_equilibrium_speed_of_sound(&endpoint).unwrap() > 0.0);
+
+    let mut invalid_composition = endpoint.clone();
+    invalid_composition.liquid.clear();
+    invalid_composition.vapor[0] = 0.0;
+    let mut invalid_amount = endpoint.clone();
+    invalid_amount.liquid_fraction -= 5.0e-10;
+    let mut off_curve = endpoint;
+    off_curve.pressure *= 1.0 + 5.0e-7;
+    for flash in [invalid_composition, invalid_amount, off_curve] {
+        assert!(matches!(
+            pets.equilibrium_properties(&flash),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            pets.equilibrium_response(&flash),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            pets.equilibrium_speed_of_sound(&flash),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            pets.baseline_equilibrium_speed_of_sound(&flash),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
 fn pets_completion_saft_hooks_response_sound_and_higher_derivatives() {
     let pets = Pets::new().unwrap();
     assert_eq!(Pets::alpha_vdw(), PETS_ALPHA_VDW);

@@ -29,8 +29,9 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
   - `ThermoModel` owning the active EOS, component metadata, optional
     `ApparentComposition`, optional SRK fallback cubic (`alternative_cubic`),
     solver bounds, phase discrimination method, atomic `replace_eos` (which
-    rebuilds all EOS-dependent metadata and validates `ApparentComposition`
-    compatibility without leaving cached fields stale), and
+    rebuilds all EOS-dependent metadata and validates any attached
+    `ApparentComposition` for both real-species count and ordered real-species
+    identities without leaving cached fields stale), and
     `redefine_critical_parameters` hook.
   - `eoslibinit` constructors (`init_thermo`, `init_cubic`, `init_cubic_pseudo`,
     `init_tc_pr`, `init_quantum_cubic`, `init_vtpr`, `init_umr`, `init_cpa`,
@@ -130,10 +131,12 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
     through `ThermoModel` (including apparent ideal TP fugacity/Gibbs `dP`,
     mapped Lee–Kesler mole basis, inactive phase-split RHS zeroing, and
     consistent mass-per-apparent-mole acoustic speed in TP, TV, and two-phase
-    modes).
-  - Constructor/state regressions for independent `alpha_ref`/`kij_ref`,
-    default `"RK"` alpha selection across `init_cubic`/`init_thermo`/`Cubic::new`,
-    and atomic `replace_eos` metadata rebuilding + apparent-map validation.
+    modes, including reduced LJTS scaling by `sum(ne)/sum(z)`).
+  - Constructor/state regressions for independent `alpha_ref`/`kij_ref` and
+    40-byte vs 100-byte Fortran reference-field limits, default `"RK"` alpha
+    selection across `init_cubic`/`init_thermo`/`Cubic::new`, and atomic
+    `replace_eos` metadata rebuilding + apparent-map dimension/identity
+    validation.
   - Typed-error verification of PR 8 / PR 9 / PR 10 boundaries.
 
 ## Explicit Boundaries & Later-Milestone Dependencies

@@ -2749,7 +2749,8 @@ fn replace_eos_rebuilds_metadata_and_validates_apparent_atomically() {
         .unwrap();
     assert!((v_id - R * 300.0 / 1.0e6).abs() < 1.0e-15);
 
-    // With an active apparent map (nc=2, nce=3), dimension-changing replacement must fail atomically.
+    // With an active apparent map (nc=2, nce=3: C1 / (N2 + CO2)), dimension-changing,
+    // same-count reordered, and same-count substituted replacements must all fail atomically.
     let mut app_model =
         ThermoModel::init_cubic("C1,N2,CO2", "SRK", CubicInitOptions::default()).unwrap();
     let mut app = ApparentComposition::with_ncsym(2, 3, 1).unwrap();
@@ -2760,32 +2761,150 @@ fn replace_eos_rebuilds_metadata_and_validates_apparent_atomically() {
     let v_before = app_model
         .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
         .unwrap();
+    let mw_before = app_model.mole_weight(&[1.0, 0.0]).unwrap();
+    assert!((mw_before - 16.0425).abs() < 1.0e-3);
 
-    let bad_replacement = IdealEos::new(&["C1", "CO2"]).unwrap();
+    let assert_unchanged = |m: &ThermoModel| {
+        assert_eq!(m.eos_id(), EosId::Srk);
+        assert_eq!(m.num_real_components(), 3);
+        assert_eq!(m.num_components(), 2);
+        assert!(m.apparent().is_some());
+        assert_eq!(m.components()[0].ident, "C1");
+        assert_eq!(m.components()[1].ident, "N2");
+        assert_eq!(m.components()[2].ident, "CO2");
+        assert!((m.mole_weight(&[1.0, 0.0]).unwrap() - mw_before).abs() < 1.0e-12);
+        let v_now = m
+            .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
+            .unwrap();
+        assert!((v_now - v_before).abs() < 1.0e-15);
+    };
+
+    // 1) Dimension-changing replacement rejected.
+    let bad_dim = IdealEos::new(&["C1", "CO2"]).unwrap();
     assert!(matches!(
-        app_model.replace_eos(bad_replacement),
+        app_model.replace_eos(bad_dim),
         Err(Error::InvalidInput(_))
     ));
-    // Original state must remain completely intact after rejected replacement.
-    assert_eq!(app_model.eos_id(), EosId::Srk);
-    assert_eq!(app_model.num_real_components(), 3);
-    assert_eq!(app_model.num_components(), 2);
-    let v_after_err = app_model
-        .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
-        .unwrap();
-    assert!((v_after_err - v_before).abs() < 1.0e-15);
+    assert_unchanged(&app_model);
 
-    // Matching nce=3 replacement succeeds while preserving the apparent map.
+    // 2) Same-count reordered species replacement rejected (CO2,N2,C1 != C1,N2,CO2).
+    let bad_reordered = IdealEos::new(&["CO2", "N2", "C1"]).unwrap();
+    assert!(matches!(
+        app_model.replace_eos(bad_reordered),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_unchanged(&app_model);
+
+    // 3) Same-count substituted species replacement rejected (C1,N2,C3 != C1,N2,CO2).
+    let bad_substituted = IdealEos::new(&["C1", "N2", "C3"]).unwrap();
+    assert!(matches!(
+        app_model.replace_eos(bad_substituted),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_unchanged(&app_model);
+
+    // 4) Matching ordered species replacement succeeds while preserving the apparent map.
     app_model
         .replace_eos(IdealEos::new(&["C1", "N2", "CO2"]).unwrap())
         .unwrap();
     assert_eq!(app_model.eos_id(), EosId::Ideal);
     assert_eq!(app_model.num_real_components(), 3);
     assert_eq!(app_model.num_components(), 2);
+    assert!(app_model.apparent().is_some());
+    assert!((app_model.mole_weight(&[1.0, 0.0]).unwrap() - mw_before).abs() < 1.0e-12);
     let v_id_app = app_model
         .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
         .unwrap();
     assert!((v_id_app - 1.4 * R * 330.0 / 2.0e6).abs() < 1.0e-14);
+
+    // 5) Once the caller explicitly clears the apparent map, reordered replacement is accepted.
+    app_model.clear_apparent();
+    app_model
+        .replace_eos(IdealEos::new(&["CO2", "N2", "C1"]).unwrap())
+        .unwrap();
+    assert_eq!(app_model.components()[0].ident, "CO2");
+    assert!((app_model.mole_weight(&[1.0, 0.0, 0.0]).unwrap() - 44.01).abs() < 1.0e-2);
+}
+
+#[test]
+fn apparent_mode_reduced_ljts_speed_of_sound_matches_real_state_tp_and_tv() {
+    let t_star = 1.5;
+    let p_star = 0.1;
+
+    let real_ljts =
+        ThermoModel::from_eos(Multiparameter::reduced_lennard_jones_truncated_shifted()).unwrap();
+    let mut app_ljts =
+        ThermoModel::from_eos(Multiparameter::reduced_lennard_jones_truncated_shifted()).unwrap();
+    let mut app = ApparentComposition::with_ncsym(1, 1, 0).unwrap();
+    app.set_v_stoich(0, 0, 2.0).unwrap();
+    app_ljts.set_apparent(app).unwrap();
+
+    assert_eq!(real_ljts.gas_constant(), 1.0);
+    assert_eq!(app_ljts.gas_constant(), 1.0);
+
+    let c_real_tp = real_ljts
+        .single_phase_speed_of_sound(t_star, p_star, &[1.0], Phase::Vapor)
+        .unwrap();
+    let v_real = real_ljts
+        .volume_tp_value(t_star, p_star, &[1.0], Phase::Vapor)
+        .unwrap();
+    let c_real_tv = real_ljts.speed_of_sound_tv(t_star, v_real, &[1.0]).unwrap();
+    assert!(
+        (c_real_tp - 1.566_012_924_8).abs() < 1.0e-7,
+        "c_real_tp={c_real_tp:.12}"
+    );
+    assert!((c_real_tv - c_real_tp).abs() < 1.0e-11);
+
+    let c_app_tp = app_ljts
+        .single_phase_speed_of_sound(t_star, p_star, &[1.0], Phase::Vapor)
+        .unwrap();
+    let c_app_tp_unnorm = app_ljts
+        .single_phase_speed_of_sound(t_star, p_star, &[3.5], Phase::Vapor)
+        .unwrap();
+    let v_app = app_ljts
+        .volume_tp_value(t_star, p_star, &[1.0], Phase::Vapor)
+        .unwrap();
+    assert!((v_app - 2.0 * v_real).abs() < 1.0e-12);
+
+    let c_app_tv = app_ljts.speed_of_sound_tv(t_star, v_app, &[1.0]).unwrap();
+    // Proportional rescaling of extensive (V, n) must preserve sound speed exactly.
+    let scale = 2.5;
+    let c_app_tv_scaled = app_ljts
+        .speed_of_sound_tv(t_star, scale * v_app, &[scale])
+        .unwrap();
+
+    assert!(
+        (c_app_tp - c_real_tp).abs() < 1.0e-11,
+        "reduced LJTS apparent TP={c_app_tp:.12} vs real={c_real_tp:.12}"
+    );
+    assert!((c_app_tp_unnorm - c_real_tp).abs() < 1.0e-11);
+    assert!(
+        (c_app_tv - c_real_tv).abs() < 1.0e-11,
+        "reduced LJTS apparent TV={c_app_tv:.12} vs real={c_real_tv:.12}"
+    );
+    assert!((c_app_tv_scaled - c_real_tv).abs() < 1.0e-11);
+
+    // Existing input validation remains intact in apparent reduced-LJTS mode.
+    assert!(matches!(
+        app_ljts.single_phase_speed_of_sound(t_star, p_star, &[0.0], Phase::Vapor),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        app_ljts.single_phase_speed_of_sound(t_star, p_star, &[-1.0], Phase::Vapor),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        app_ljts.speed_of_sound_tv(t_star, -v_app, &[1.0]),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        app_ljts.speed_of_sound_tv(t_star, v_app, &[0.0]),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        app_ljts.speed_of_sound_tv(t_star, v_app, &[1.0, 0.0]),
+        Err(Error::InvalidInput(_))
+    ));
 }
 
 #[test]

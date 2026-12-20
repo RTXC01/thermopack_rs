@@ -1286,16 +1286,41 @@ impl ThermoModel {
     /// (`eos_id`, `components`, `ljs_ideal`, `nph`, `alternative_cubic`, temperature bounds)
     /// and validating any active [`ApparentComposition`].
     ///
-    /// If an apparent composition map is active and its real-species dimension `nce` does not
-    /// match the replacement EOS, this returns [`Error::InvalidInput`] without modifying `self`.
+    /// When an apparent composition map is active, its stoichiometry columns are positional, so
+    /// both the real-species count (`nce`) and ordered real-component identities (including
+    /// reduced-vs-SI unit basis and pseudo-component parameters) must match the replacement EOS.
+    /// Otherwise this returns [`Error::InvalidInput`] without modifying `self`. Callers changing
+    /// species identity or ordering should call [`ThermoModel::clear_apparent`] before replacing
+    /// the EOS and then attach a matching map via [`ThermoModel::set_apparent`].
     pub fn replace_eos(&mut self, eos: impl Into<ThermoEos>) -> Result<()> {
         let replacement = Self::from_eos(eos)?;
-        if let Some(app) = &self.apparent
-            && app.nce() != replacement.components.len()
-        {
-            return Err(Error::InvalidInput(
-                "apparent composition real species count does not match replacement EOS",
-            ));
+        if let Some(app) = &self.apparent {
+            if app.nce() != replacement.components.len() {
+                return Err(Error::InvalidInput(
+                    "apparent composition real species count does not match replacement EOS",
+                ));
+            }
+            let same_unit_basis =
+                (self.gas_constant() == 1.0) == (replacement.gas_constant() == 1.0);
+            let same_identities = same_unit_basis
+                && self.components.len() == replacement.components.len()
+                && self
+                    .components
+                    .iter()
+                    .zip(&replacement.components)
+                    .all(|(old, new)| {
+                        old.ident == new.ident
+                            && (old.ident != "PSEUDO"
+                                || (old.molar_mass == new.molar_mass
+                                    && old.critical_temperature == new.critical_temperature
+                                    && old.critical_pressure == new.critical_pressure
+                                    && old.acentric_factor == new.acentric_factor))
+                    });
+            if !same_identities {
+                return Err(Error::InvalidInput(
+                    "apparent composition real species identities do not match replacement EOS",
+                ));
+            }
         }
         self.eos = replacement.eos;
         self.eos_id = replacement.eos_id;
@@ -1571,21 +1596,32 @@ impl ThermoModel {
     }
 
     /// Mixture mass per apparent mole in kg/(apparent mol) for acoustic formulas
-    /// (or `1.0` for reduced LJTS).
+    /// (or reduced mass per apparent mole `m.molar_mass() * sum(ne) / sum(z)` for reduced LJTS).
     ///
-    /// When apparent composition is inactive (`ne == z`), this equals `mole_weight(z) * 1e-3`.
+    /// When apparent composition is inactive (`ne == z`), this equals `mole_weight(z) * 1e-3`
+    /// (or `m.molar_mass()` for reduced LJTS).
     /// When apparent composition is active, `specific_volume`, `entropy`, and `two_phase_speed_of_sound`
     /// operate per apparent mole of feed `z`, so the consistent acoustic mass basis is
-    /// `sum_i (ne_i * M_i) / sum_j z_j * 1e-3`.
+    /// `sum_i (ne_i * M_i) / sum_j z_j * 1e-3` (and `m.molar_mass() * sum(ne) / sum(z)` in
+    /// reduced LJTS units).
     pub(crate) fn molar_mass_per_apparent_mol_kg(&self, z: &[f64]) -> Result<f64> {
         let ne = self.apparent_to_real_moles_cow(z)?;
+        let n_app: f64 = z.iter().sum();
+        if n_app <= 0.0 || !n_app.is_finite() {
+            return Err(Error::InvalidInput("positive total mole number required"));
+        }
         match &self.eos {
-            ThermoEos::Multiparameter(m) if m.gas_constant() == 1.0 => Ok(m.molar_mass()),
-            _ => {
-                let n_app: f64 = z.iter().sum();
-                if n_app <= 0.0 || !n_app.is_finite() {
+            ThermoEos::Multiparameter(m) if m.gas_constant() == 1.0 => {
+                if self.apparent.is_none() {
+                    return Ok(m.molar_mass());
+                }
+                let n_real: f64 = ne.iter().sum();
+                if n_real <= 0.0 || !n_real.is_finite() {
                     return Err(Error::InvalidInput("positive total mole number required"));
                 }
+                Ok(m.molar_mass() * (n_real / n_app))
+            }
+            _ => {
                 let mass_g: f64 = ne
                     .iter()
                     .zip(&self.components)

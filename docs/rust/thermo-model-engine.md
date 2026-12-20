@@ -38,10 +38,18 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
     `init_pcsaft`, `init_saftvrmie`, `init_quantum_saftvrmie`, `init_extcsp`,
     `init_lee_kesler`, `init_multiparameter`, `init_pets`, `init_ljs`,
     `init_lj`, `init_ideal`), keeping `alpha_ref` and `kij_ref` strictly
-    independent in `init_thermo` and applying the Redlich–Kwong alpha law by
-    default for `"RK"` in both `init_thermo` and `init_cubic` (while `eos_id()`
-    aliases `RedlichKwong` to `EosId::Srk` because `eosdata.f90` defines no
-    `cbRK` sub-index; `as_cubic().unwrap().kind()` preserves `CubicKind::RedlichKwong`).
+    independent (each truncated to Fortran's 40-byte `ref_len`) in
+    `init_thermo`, applying `eoslibinit::init_cubic`'s two field widths (100-byte
+    `paramref_loc` for `"tcPR"` / `"QuantumCubic"` mode activation and binary
+    `kij`/`lij`/excess-Gibbs lookups; 40-byte `ref_local` for pure TWU/MC alpha
+    and Peneloux volume-shift lookups), preserving the caller's reference chain
+    and default `Tmin` (`80 K`) when generic `init_cubic` enables
+    `"QuantumCubic"` while dedicated `init_quantum_cubic` / `Cubic::quantum`
+    retains `"QuantumCubic/tcPR/DEFAULT"` and `Tmin = 2 K`, and applying the
+    Redlich–Kwong alpha law by default for `"RK"` in both `init_thermo` and
+    `init_cubic` (while `eos_id()` aliases `RedlichKwong` to `EosId::Srk`
+    because `eosdata.f90` defines no `cbRK` sub-index;
+    `as_cubic().unwrap().kind()` preserves `CubicKind::RedlichKwong`).
   - Generic `eostv` / `single_phase` TV entry points (`fres_ne_tv`, `fres_tv`,
     `fres_vvv_tv`, `fideal_ne_tv`, `fideal_tv`, `pressure_tv`,
     `baseline_pressure_tv`, `internal_energy_tv`, `free_energy_tv`,
@@ -132,12 +140,15 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
     mapped Lee–Kesler mole basis, inactive phase-split RHS zeroing, and
     consistent mass-per-apparent-mole acoustic speed in TP, TV, and two-phase
     modes, including reduced LJTS scaling by `sum(ne)/sum(z)`).
-  - Constructor/state regressions for independent `alpha_ref`/`kij_ref` and
-    the 40-byte and 100-byte Fortran reference-field limits before selecting
-    cubic modes, default `"RK"` alpha
-    selection across `init_cubic`/`init_thermo`/`Cubic::new`, and atomic
-    `replace_eos` metadata rebuilding + apparent-map dimension/identity
-    validation after critical metadata updates.
+  - Constructor/state regressions for independent `alpha_ref`/`kij_ref`,
+    `init_cubic`'s 40/41-byte pure-parameter (`ref_local`) and 100/101-byte
+    mode/binary (`paramref_loc`) boundaries (including `tcPR`,
+    `tcPR-ENGINEERING`, `QuantumCubic/tcPR-ENGINEERING`, bare `QuantumCubic`,
+    dedicated `init_quantum_cubic`, and quantum fluid `H2,C1` pinned to live
+    Fortran values), default `"RK"` alpha selection across
+    `init_cubic`/`init_thermo`/`Cubic::new`, and atomic `replace_eos` metadata
+    rebuilding + apparent-map dimension/identity validation after critical
+    metadata updates.
   - Typed-error verification of PR 8 / PR 9 / PR 10 boundaries.
 
 ## Explicit Boundaries & Later-Milestone Dependencies

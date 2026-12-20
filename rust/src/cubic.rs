@@ -906,6 +906,79 @@ impl Cubic {
         Ok(model)
     }
 
+    /// Construct a cubic model matching `eoslibinit::init_cubic`'s Fortran field widths:
+    /// - `paramref_loc` (`character(len=100)`) governs `"tcPR"` / `"QuantumCubic"` mode
+    ///   activation (`stringmod::string_match`) and binary interaction (`kij`, `lij`) plus
+    ///   excess-Gibbs (`interGE`) lookups (`parameters::get_binary_db_idx`).
+    /// - `ref_local` (`character(len=ref_len)`, 40 bytes) governs pure-component TWU/MC alpha
+    ///   (`cbalpha::getAlphaTwuParamsFromDb` / `getAlphaMCParamsFromDb`) and Peneloux
+    ///   volume-shift (`volume_shift::get_database_ci`) lookups.
+    ///
+    /// Unlike [`Cubic::quantum`], activating `"QuantumCubic"` through `init_cubic` preserves
+    /// the caller's truncated reference chain and default solver temperature bounds instead of
+    /// substituting `"QuantumCubic/tcPR/DEFAULT"` and `Tmin = 2 K`.
+    pub(crate) fn with_init_cubic_references(
+        kind: CubicKind,
+        names: &[&str],
+        mixing_rule: crate::excess_gibbs::MixingRule,
+        alpha: crate::AlphaCorrelation,
+        parameter_reference: &str,
+        volume_translation: bool,
+    ) -> Result<Self> {
+        // ref_len in thermopack_constants.f90, used by cbalpha and volume_shift pure lookups.
+        const PURE_REF_LEN: usize = 40;
+        let paramref_loc =
+            truncate_parameter_reference(parameter_reference, CUBIC_PARAMETER_REFERENCE_LEN);
+        let pure_ref = truncate_parameter_reference(paramref_loc, PURE_REF_LEN);
+        let reference_upper = paramref_loc.to_ascii_uppercase();
+        let is_tcpr = reference_upper.contains("TCPR");
+        let is_quantum = reference_upper.contains("QUANTUMCUBIC");
+        let effective_alpha = if is_tcpr || is_quantum {
+            crate::AlphaCorrelation::Twu
+        } else {
+            alpha
+        };
+        let mut model = Self::new_with_references(
+            kind,
+            names,
+            effective_alpha,
+            pure_ref,
+            paramref_loc,
+            is_quantum,
+        )?;
+        if volume_translation || is_tcpr || is_quantum {
+            model.enable_volume_translation(pure_ref)?;
+        }
+        if mixing_rule.is_excess_gibbs() {
+            if matches!(
+                mixing_rule,
+                crate::excess_gibbs::MixingRule::HuronVidal1
+                    | crate::excess_gibbs::MixingRule::HuronVidal2
+                    | crate::excess_gibbs::MixingRule::Nrtl
+                    | crate::excess_gibbs::MixingRule::HvWongSandler
+            ) {
+                model.kij.fill(0.0);
+                model.lij.fill(0.0);
+                model.rebuild_pairs();
+            }
+            let comp_idents: Vec<&str> = model.components.iter().map(|c| c.ident).collect();
+            let database_eos = if kind == CubicKind::RedlichKwong {
+                "SRK"
+            } else {
+                kind.name()
+            };
+            model.excess_gibbs = Some(crate::excess_gibbs::ExcessGibbsMixture::new(
+                &comp_idents,
+                mixing_rule,
+                database_eos,
+                Some(paramref_loc),
+                &model.kij,
+            )?);
+            model.mixing_rule = mixing_rule;
+        }
+        Ok(model)
+    }
+
     /// Construct a cubic model with independent alpha and binary-interaction references
     /// matching `eoslibinit::init_thermo` / `init_thermopack`.
     ///

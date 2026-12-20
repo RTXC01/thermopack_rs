@@ -27,10 +27,10 @@ use crate::ideal_eos::{
 };
 use crate::{
     AlphaCorrelation, ApparentComposition, Component, Cpa, CpaCubicKind, CpaOptions, Cubic,
-    CubicKind, CubicOptions, Error, ExtCsp, ExtCspOptions, ExtCspReferenceKind, FlashResult,
-    IdealGas, LeeKesler, LennardJonesKind, LjUfPotential, LjsBh, LjsUf, LjsUv, LjsWca, MbwrFluid,
-    MbwrKind, MixingRule, Multiparameter, MultiparameterIdealMixture, PcSaft, PcSaftKind,
-    PcSaftOptions, Pets, Phase, PseudoCritical, R, Result, SaftVrMie,
+    CubicKind, Error, ExtCsp, ExtCspOptions, ExtCspReferenceKind, FlashResult, IdealGas, LeeKesler,
+    LennardJonesKind, LjUfPotential, LjsBh, LjsUf, LjsUv, LjsWca, MbwrFluid, MbwrKind, MixingRule,
+    Multiparameter, MultiparameterIdealMixture, PcSaft, PcSaftKind, PcSaftOptions, Pets, Phase,
+    PseudoCritical, R, Result, SaftVrMie,
 };
 
 /// Default lower temperature solver bound (K) (`thermopack_var::tpTmin`).
@@ -895,35 +895,27 @@ impl ThermoModel {
             options.parameter_reference,
             CUBIC_PARAMETER_REFERENCE_LEN,
         );
-        let is_quantum = contains_reference_token(parameter_reference, "QuantumCubic");
-        let is_tcpr = contains_reference_token(parameter_reference, "tcPR");
+        let reference_upper = parameter_reference.to_ascii_uppercase();
+        let is_quantum = reference_upper.contains("QUANTUMCUBIC");
+        let is_tcpr = reference_upper.contains("TCPR");
 
-        let cubic =
-            if is_quantum && kind == CubicKind::PengRobinson && mixing_rule == MixingRule::VdW {
-                Cubic::quantum(&names)?
-            } else {
-                let alpha_corr = if is_quantum || is_tcpr {
-                    AlphaCorrelation::Twu
-                } else if kind == CubicKind::RedlichKwong
-                    && options.alpha.trim().eq_ignore_ascii_case("CLASSIC")
-                {
-                    AlphaCorrelation::RedlichKwong
-                } else {
-                    AlphaCorrelation::from_name(options.alpha)?
-                };
-                let vol_shift = options.volume_shift || is_quantum || is_tcpr;
-                Cubic::with_options(
-                    kind,
-                    &names,
-                    CubicOptions {
-                        alpha: Some(alpha_corr),
-                        parameter_reference,
-                        volume_translation: vol_shift,
-                        mixing_rule,
-                        wong_sandler: None,
-                    },
-                )?
-            };
+        let alpha_corr = if is_quantum || is_tcpr {
+            AlphaCorrelation::Twu
+        } else if kind == CubicKind::RedlichKwong
+            && options.alpha.trim().eq_ignore_ascii_case("CLASSIC")
+        {
+            AlphaCorrelation::RedlichKwong
+        } else {
+            AlphaCorrelation::from_name(options.alpha)?
+        };
+        let cubic = Cubic::with_init_cubic_references(
+            kind,
+            &names,
+            mixing_rule,
+            alpha_corr,
+            parameter_reference,
+            options.volume_shift,
+        )?;
         Self::from_eos(cubic)
     }
 
@@ -3755,12 +3747,6 @@ fn parse_mixing_rule(name: &str) -> Result<MixingRule> {
             "unsupported mixing rule: {other}"
         ))),
     }
-}
-
-fn contains_reference_token(reference: &str, token: &str) -> bool {
-    reference
-        .split('/')
-        .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
 fn extract_components(eos: &ThermoEos) -> Result<Vec<Component>> {

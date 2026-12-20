@@ -2651,9 +2651,9 @@ fn init_thermo_limits_each_cubic_reference_to_its_fortran_field() {
 
 #[test]
 fn init_cubic_selects_special_modes_within_the_fortran_reference_field() {
-    let volume = |parameter_reference: &str| {
+    let build = |comps: &str, parameter_reference: &str| {
         ThermoModel::init_cubic(
-            "H2O,O2",
+            comps,
             "PR",
             CubicInitOptions {
                 parameter_reference,
@@ -2661,20 +2661,114 @@ fn init_cubic_selects_special_modes_within_the_fortran_reference_field() {
             },
         )
         .unwrap()
-        .volume_tp_value(430.0, 1.0e6, &[0.6, 0.4], Phase::Vapor)
-        .unwrap()
     };
-    let default = volume("DEFAULT");
-    assert!((default - 3.473_870_370_579_574_4e-3).abs() < 1.0e-12);
-    for token in ["tcPR", "QuantumCubic"] {
-        let active = volume(token);
-        assert!((active - default).abs() > 1.0e-8);
-        let at_limit = format!("{}/{}", "x".repeat(99 - token.len()), token);
-        assert_eq!(at_limit.len(), 100);
-        assert!((volume(&at_limit) - active).abs() < 1.0e-15, "{token}");
-        let past_limit = format!("{}/{}", "x".repeat(100), token);
-        assert!((volume(&past_limit) - default).abs() < 1.0e-15, "{token}");
-    }
+    let eval_h2o_o2 = |parameter_reference: &str| {
+        let model = build("H2O,O2", parameter_reference);
+        let v = model
+            .volume_tp_value(430.0, 1.0e6, &[0.6, 0.4], Phase::Vapor)
+            .unwrap();
+        let kij = model.eos().as_cubic().unwrap().kij(0, 1).unwrap();
+        (model, v, kij)
+    };
+
+    // Pinned live Fortran init_cubic / init_quantum_cubic values for PR H2O,O2 at 430 K, 1 MPa, [0.6, 0.4]:
+    let (_, v_default, k_default) = eval_h2o_o2("DEFAULT");
+    assert!((v_default - 3.473_870_370_579_574_4e-3).abs() < 1.0e-15);
+    assert_eq!(k_default, 0.0);
+
+    // tcPR pure-parameter 40/41-byte boundary and 100/101-byte mode boundary:
+    let tcpr_40 = format!("{}/tcPR", "x".repeat(35));
+    assert_eq!(tcpr_40.len(), 40);
+    let tcpr_41 = format!("{}/tcPR", "x".repeat(36));
+    assert_eq!(tcpr_41.len(), 41);
+    let tcpr_100 = format!("{}/tcPR", "x".repeat(95));
+    assert_eq!(tcpr_100.len(), 100);
+    let tcpr_101 = format!("{}/tcPR", "x".repeat(96));
+    assert_eq!(tcpr_101.len(), 101);
+
+    let (_, v_tcpr_40, _) = eval_h2o_o2(&tcpr_40);
+    let (_, v_tcpr_41, _) = eval_h2o_o2(&tcpr_41);
+    let (_, v_tcpr_100, _) = eval_h2o_o2(&tcpr_100);
+    let (_, v_tcpr_101, _) = eval_h2o_o2(&tcpr_101);
+    assert!((v_tcpr_40 - 3.473_450_704_466_898e-3).abs() < 1.0e-12);
+    assert!((v_tcpr_41 - 3.473_543_952_507_844e-3).abs() < 1.0e-12);
+    assert!((v_tcpr_100 - 3.473_543_952_507_844e-3).abs() < 1.0e-12);
+    assert!((v_tcpr_101 - v_default).abs() < 1.0e-15);
+
+    // tcPR-ENGINEERING: pure Peneloux ci uses 40-byte ref_local while binary kij and tcPR mode use 100-byte paramref_loc:
+    let eng_40 = format!("{}/tcPR-ENGINEERING", "x".repeat(23));
+    assert_eq!(eng_40.len(), 40);
+    let eng_41 = format!("{}/tcPR-ENGINEERING", "x".repeat(24));
+    assert_eq!(eng_41.len(), 41);
+    let eng_100 = format!("{}/tcPR-ENGINEERING", "x".repeat(83));
+    assert_eq!(eng_100.len(), 100);
+    let eng_101 = format!("{}/tcPR-ENGINEERING", "x".repeat(84));
+    assert_eq!(eng_101.len(), 101);
+
+    let (_, v_eng_short, k_eng_short) = eval_h2o_o2("tcPR-ENGINEERING");
+    let (_, v_eng_40, k_eng_40) = eval_h2o_o2(&eng_40);
+    let (_, v_eng_41, k_eng_41) = eval_h2o_o2(&eng_41);
+    let (_, v_eng_100, k_eng_100) = eval_h2o_o2(&eng_100);
+    let (_, v_eng_101, k_eng_101) = eval_h2o_o2(&eng_101);
+    assert_eq!(k_eng_short, -0.26);
+    assert_eq!(k_eng_40, -0.26);
+    assert_eq!(k_eng_41, -0.26);
+    assert_eq!(k_eng_100, -0.26);
+    assert_eq!(k_eng_101, 0.0);
+    assert!((v_eng_short - 3.463_489_006_981_231e-3).abs() < 1.0e-12);
+    assert!((v_eng_40 - 3.463_489_006_981_231e-3).abs() < 1.0e-12);
+    assert!((v_eng_41 - 3.464_238_035_911_091e-3).abs() < 1.0e-12);
+    assert!((v_eng_100 - 3.464_238_035_911_091e-3).abs() < 1.0e-12);
+    // At byte 101, ".../tcPR-ENGINEERIN" still triggers tcPR mode (fallback pure params), while kij drops to 0.
+    assert!((v_eng_101 - 3.473_543_952_507_844e-3).abs() < 1.0e-12);
+
+    // QuantumCubic via generic init_cubic preserves caller's reference chain and default Tmin (80 K):
+    let (m_qc_eng, v_qc_eng, k_qc_eng) = eval_h2o_o2("QuantumCubic/tcPR-ENGINEERING");
+    assert_eq!(k_qc_eng, -0.26);
+    assert!((v_qc_eng - 3.463_489_006_981_231e-3).abs() < 1.0e-12);
+    assert_eq!(m_qc_eng.temperature_bounds().0, 80.0);
+
+    let (m_qc_bare, v_qc_bare, k_qc_bare) = eval_h2o_o2("QuantumCubic");
+    let qc_100 = format!("{}/QuantumCubic", "x".repeat(87));
+    assert_eq!(qc_100.len(), 100);
+    let qc_101 = format!("{}/QuantumCubic", "x".repeat(88));
+    assert_eq!(qc_101.len(), 101);
+    let (_, v_qc_100, k_qc_100) = eval_h2o_o2(&qc_100);
+    let (_, v_qc_101, k_qc_101) = eval_h2o_o2(&qc_101);
+    assert_eq!(k_qc_bare, 0.0);
+    assert_eq!(k_qc_100, 0.0);
+    assert_eq!(k_qc_101, 0.0);
+    assert!((v_qc_bare - 3.473_543_952_507_844e-3).abs() < 1.0e-12);
+    assert!((v_qc_100 - 3.473_543_952_507_844e-3).abs() < 1.0e-12);
+    assert!((v_qc_101 - v_default).abs() < 1.0e-15);
+    assert_eq!(m_qc_bare.temperature_bounds().0, 80.0);
+
+    // Dedicated init_quantum_cubic retains QuantumCubic/tcPR/DEFAULT and Tmin = 2 K:
+    let m_qc_ded = ThermoModel::init_quantum_cubic("H2O,O2", None).unwrap();
+    let v_qc_ded = m_qc_ded
+        .volume_tp_value(430.0, 1.0e6, &[0.6, 0.4], Phase::Vapor)
+        .unwrap();
+    assert!((v_qc_ded - 3.473_450_704_466_898e-3).abs() < 1.0e-12);
+    assert_eq!(m_qc_ded.eos().as_cubic().unwrap().kij(0, 1).unwrap(), 0.0);
+    assert_eq!(m_qc_ded.temperature_bounds().0, 2.0);
+
+    // Quantum fluid H2,C1 at 100 K, 1 MPa, [0.5, 0.5]: verifies Quantum beta + critical overrides
+    // stay active up to byte 100 while QuantumCubic pure TWU/ci lookup obeys the 40-byte ref_local limit.
+    let vol_h2c1 = |pref: &str| {
+        build("H2,C1", pref)
+            .volume_tp_value(100.0, 1.0e6, &[0.5, 0.5], Phase::Vapor)
+            .unwrap()
+    };
+    let h2_qc_40 = format!("{}/QuantumCubic", "x".repeat(27));
+    assert_eq!(h2_qc_40.len(), 40);
+    let h2_qc_41 = format!("{}/QuantumCubic", "x".repeat(28));
+    assert_eq!(h2_qc_41.len(), 41);
+    assert!((vol_h2c1("DEFAULT") - 6.827_462_250_770_127e-4).abs() < 1.0e-12);
+    assert!((vol_h2c1("QuantumCubic") - 6.971_651_319_239_443e-4).abs() < 1.0e-12);
+    assert!((vol_h2c1(&h2_qc_40) - 6.971_651_319_239_443e-4).abs() < 1.0e-12);
+    assert!((vol_h2c1(&h2_qc_41) - 6.857_725_193_928_599e-4).abs() < 1.0e-12);
+    assert!((vol_h2c1(&qc_100) - 6.857_725_193_928_599e-4).abs() < 1.0e-12);
+    assert!((vol_h2c1(&qc_101) - 6.827_462_250_770_127e-4).abs() < 1.0e-12);
 }
 
 #[test]

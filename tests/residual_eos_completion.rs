@@ -2218,6 +2218,21 @@ fn mbwr_find_extremum_and_meta_extrem_certify_residual_and_curvature() {
     // True vapor spinodal at 150 K, p_in = 2.0 MPa (> P_spin_vap) IS certified with d^2P/drho^2 < 0.
     let ext_v = prep_150.find_extremum(2.0e6, Phase::Vapor, 1.0e-3).unwrap();
     assert!(ext_v.found);
+    let warm_capped = prep_150
+        .find_extremum(1.0e6, Phase::Vapor, ext_v.density)
+        .unwrap();
+    assert!(!warm_capped.found, "{warm_capped:?}");
+    let warm_valid = prep_150
+        .find_extremum(2.0e6, Phase::Vapor, ext_v.density)
+        .unwrap();
+    assert!(warm_valid.found);
+    assert_close(
+        "warm vapor spinodal",
+        warm_valid.density,
+        ext_v.density,
+        1e-12,
+        1e-8,
+    );
     let qv = c1
         .prepare(150.0)
         .unwrap()

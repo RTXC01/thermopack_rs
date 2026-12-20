@@ -618,7 +618,7 @@ impl PreparedMbwrDensity {
         }
     }
 
-    fn is_certified_spinodal(&self, phase: Phase, rho_mol_l: f64, q: [f64; 3]) -> bool {
+    fn is_certified_spinodal(&self, p_in: f64, phase: Phase, rho_mol_l: f64, q: [f64; 3]) -> bool {
         if !rho_mol_l.is_finite()
             || rho_mol_l <= 0.0
             || !q[0].is_finite()
@@ -627,12 +627,12 @@ impl PreparedMbwrDensity {
         {
             return false;
         }
-        let curvature_ok = match phase {
-            Phase::Vapor => q[2] < 0.0,
+        let branch_ok = match phase {
+            Phase::Vapor => q[2] < 0.0 && (0.0..=p_in).contains(&q[0]),
             Phase::Liquid => q[2] > 0.0,
             Phase::MinimumGibbs => false,
         };
-        if !curvature_ok {
+        if !branch_ok {
             return false;
         }
         let scale = (KR * self.t)
@@ -693,7 +693,7 @@ impl PreparedMbwrDensity {
             rho += drho;
             if (drho / rho).abs() < rho_extrem_rel_tol {
                 let q_final = self.pressure::<true>(rho);
-                found_extrem = self.is_certified_spinodal(phase, rho, q_final);
+                found_extrem = self.is_certified_spinodal(p_in, phase, rho, q_final);
                 break;
             } else if n_iter >= MAX_ITER_EXTR
                 || (phase == Phase::Liquid && rho < 0.0)
@@ -707,7 +707,7 @@ impl PreparedMbwrDensity {
                 // Only declare a spinodal if the iterate actually satisfies the
                 // conditioned dP/drho = 0 residual and liquid convexity d^2P/drho^2 > 0.
                 let q_final = self.pressure::<true>(rho);
-                found_extrem = self.is_certified_spinodal(phase, rho, q_final);
+                found_extrem = self.is_certified_spinodal(p_in, phase, rho, q_final);
                 break;
             }
         }
@@ -716,6 +716,7 @@ impl PreparedMbwrDensity {
 
     /// Direct port of `src/mbwr.f90:find_extremum` locating the metastable spinodal
     /// extremum (`dP/drho = 0`) from an explicit SI initial density `[mol/m^3]`.
+    /// A reported vapor extremum has pressure in `[0, p]`.
     pub fn find_extremum(
         &self,
         p: f64,

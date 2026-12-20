@@ -835,9 +835,13 @@ identified the following upstream Fortran defects:
    `stoperror` whenever `dvdp_u` or `dvdt_u` is requested. Native
    `ThermoModel::uv_derivatives_two_phase` computes all four derivatives
    analytically.
+9. `src/state_functions.f90` (`dnvdX`): pins the matrix row for a component
+   absent from the feed, then fills the right-hand side with its fugacity
+   derivative. Native `ThermoModel::dnv_dx` also zeros the two right-hand sides
+   for that component so its vapor inventory stays fixed.
 
 Defects 1, 2, 4, 5, and 7 are verified live and fail-closed against
 `.reference/thermopack.dll` in `tools/rust_port/validate_thermo_model_engine.py`
 (with negative parser self-tests under `python` and `python -O`), and defects
-1–8 are verified in `tests/thermo_model_engine.rs`. See
+1–9 are verified in `tests/thermo_model_engine.rs`. See
 [thermo-model-engine.md](thermo-model-engine.md).

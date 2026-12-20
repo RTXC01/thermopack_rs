@@ -487,12 +487,14 @@ impl ThermoModel {
         let fug_l = self.thermo(t, p, state.x, phase_x)?;
         let fug_v = self.thermo(t, p, state.y, phase_y)?;
 
-        let mut rhs_t: Vec<f64> = (0..nc)
-            .map(|i| -(fug_v.dlnphi_dt[i] - fug_l.dlnphi_dt[i]))
-            .collect();
-        let mut rhs_p: Vec<f64> = (0..nc)
-            .map(|i| -(fug_v.dlnphi_dp[i] - fug_l.dlnphi_dp[i]))
-            .collect();
+        let mut rhs_t = vec![0.0; nc];
+        let mut rhs_p = vec![0.0; nc];
+        for (i, &feed) in state.feed.iter().enumerate() {
+            if feed > 0.0 {
+                rhs_t[i] = fug_l.dlnphi_dt[i] - fug_v.dlnphi_dt[i];
+                rhs_p[i] = fug_l.dlnphi_dp[i] - fug_v.dlnphi_dp[i];
+            }
+        }
         let mut mat_t = sys.matrix.clone();
         let mut mat_p = sys.matrix;
         let mut piv_t = vec![0isize; nc];

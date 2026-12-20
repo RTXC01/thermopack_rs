@@ -2332,6 +2332,75 @@ fn independent_finite_difference_derivatives_and_defect_fixes() {
 }
 
 #[test]
+fn phase_split_derivatives_hold_absent_components_fixed() {
+    let cubic = Cubic::new(CubicKind::PengRobinson, &["C1", "C3", "NC5"]).unwrap();
+    let model = ThermoModel::init_cubic("C1,C3,NC5", "PR", CubicInitOptions::default()).unwrap();
+    let t = 260.0;
+    let p = 2.5e6;
+    let feed = [0.5, 0.5, 0.0];
+    let flash = cubic.tp_flash(t, p, &feed).unwrap();
+    let state = TwoPhaseState::from_flash(&flash);
+    assert_eq!(state.phase, PhaseFlag::TwoPhase);
+    assert_eq!(state.x[2], 0.0);
+    assert_eq!(state.y[2], 0.0);
+
+    let derivative = model.dnv_dx(&state).unwrap();
+    assert_eq!(derivative.dn_dt[2], 0.0);
+    assert_eq!(derivative.dn_dp[2], 0.0);
+
+    let dt = 1.0e-3;
+    let dp = 100.0;
+    let beta_v = |t, p| cubic.tp_flash(t, p, &feed).unwrap().vapor_fraction;
+    let fd_dt = (beta_v(t + dt, p) - beta_v(t - dt, p)) / (2.0 * dt);
+    let fd_dp = (beta_v(t, p + dp) - beta_v(t, p - dp)) / (2.0 * dp);
+    assert!((derivative.dbeta_dt - fd_dt).abs() < 1.0e-5 * fd_dt.abs());
+    assert!((derivative.dbeta_dp - fd_dp).abs() < 1.0e-5 * fd_dp.abs());
+}
+
+#[test]
+fn apparent_ideal_tp_properties_and_lee_kesler_jacobian() {
+    let mut ideal = ThermoModel::init_ideal("C1,N2,CO2", None).unwrap();
+    let mut lee_kesler = ThermoModel::init_lee_kesler("C1,N2,CO2", None).unwrap();
+    for model in [&mut ideal, &mut lee_kesler] {
+        let mut map = ApparentComposition::with_ncsym(2, 3, 1).unwrap();
+        map.set_v_stoich(0, 0, 1.0).unwrap();
+        map.set_v_stoich(1, 1, 1.0).unwrap();
+        map.set_v_stoich(1, 2, 1.0).unwrap();
+        model.set_apparent(map).unwrap();
+    }
+
+    let t = 330.0;
+    let p = 2.0e6;
+    let z = [0.6, 0.4];
+    let v = ideal.specific_volume(t, p, &z, Phase::Vapor).unwrap().value;
+    let tvp = ideal.thermo_tvp(t, v, &z).unwrap();
+    for (phase, expected) in [
+        (Phase::Vapor, PhaseFlag::Vapor),
+        (Phase::MinimumGibbs, PhaseFlag::Single),
+    ] {
+        let tp = ideal.thermo(t, p, &z, phase).unwrap();
+        assert_eq!(tp.phase_found, expected);
+        assert!((tp.volume - v).abs() < 1.0e-15);
+        assert!((tp.ln_phi[0] - (1.0_f64 / 1.4).ln()).abs() < 1.0e-12);
+        assert!((tp.ln_phi[1] - (z[1] / 1.4_f64.powi(2)).ln()).abs() < 1.0e-12);
+        for (tp_dn, tvp_dn) in tp.dlnphi_dn.iter().zip(&tvp.dlnphi_dn) {
+            assert!((tp_dn - tvp_dn).abs() < 1.0e-12);
+        }
+        let gibbs = ideal.gibbs(t, p, &z, phase, false).unwrap();
+        assert!((gibbs.dp - v).abs() < 1.0e-15);
+    }
+
+    let fugacity = |n: &[f64]| lee_kesler.thermo(t, p, n, Phase::Vapor).unwrap();
+    let dn = 1.0e-5;
+    let mut plus = z;
+    let mut minus = z;
+    plus[1] += dn;
+    minus[1] -= dn;
+    let fd = (fugacity(&plus).ln_phi[1] - fugacity(&minus).ln_phi[1]) / (2.0 * dn);
+    assert!((fugacity(&z).dlnphi_dn[3] - fd).abs() < 1.0e-7);
+}
+
+#[test]
 fn apparent_composition_through_thermo_model() {
     // 2 apparent components mapped to 3 real components (1 symmetric solvent + 1 dissociating salt)
     let mut model =

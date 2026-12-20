@@ -2747,7 +2747,7 @@ impl ThermoModel {
         phase: Phase,
     ) -> Result<TpFugacityResult> {
         match &self.eos {
-            ThermoEos::Ideal(m) => {
+            ThermoEos::Ideal(m) if self.apparent.is_none() => {
                 let nc = x.len();
                 let v = m.specific_volume(t, p, x, phase)?;
                 Ok(TpFugacityResult {
@@ -2767,8 +2767,12 @@ impl ThermoModel {
                 let v = prep.specific_volume(t, p, phase)?;
                 let fug = prep.ln_fugacity_derivatives(t, p, phase)?;
                 let nce = ze.len();
-                let dn_flat = fug.dn;
+                let mut dn_flat = fug.dn;
                 if let Some(app) = &self.apparent {
+                    // The prepared Jacobian is for one real mole.
+                    for derivative in &mut dn_flat {
+                        *derivative /= sumne;
+                    }
                     let res = app.tp_lnfug_apparent(
                         x,
                         &ne,
@@ -3331,7 +3335,7 @@ impl ThermoModel {
                 Ok(TpScalar {
                     value: h.value - t * s.value,
                     dt: -s.value,
-                    dp: rgas * t / p,
+                    dp: -t * s.dp,
                     dn,
                 })
             }

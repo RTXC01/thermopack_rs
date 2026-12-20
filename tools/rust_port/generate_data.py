@@ -25,14 +25,6 @@ def compiled_components(path):
             values = dict(re.findall(r'(\w+)\s*=\s*"([^"]*)"', block))
             for key, value in re.findall(r'\b(\w+)\s*=\s*([+-]?[\d.]+(?:[eEdD][+-]?\d+)?)', block):
                 values[key] = float(value.replace('D', 'e').replace('d', 'e'))
-            if datatype == 'gendatadb':
-                ant_match = re.search(r'\bant\s*=\s*\(/(.*?)/\)', block, re.S)
-                if ant_match:
-                    values['ant'] = [float(v.strip().replace('D', 'e').replace('d', 'e'))
-                                     for v in ant_match[1].replace('&', '').split(',')]
-                    assert len(values['ant']) == 3
-                else:
-                    values['ant'] = [0.0, 0.0, 0.0]
             if datatype == 'cpdata':
                 if 'DEFAULT' not in values['ref'].upper():
                     continue
@@ -42,6 +34,23 @@ def compiled_components(path):
                 assert len(values['cp']) == 21
             output[values['ident' if datatype == 'gendatadb' else 'cid']] = values
     return general, heat_capacity
+
+
+def compiled_antoine_coefficients(path):
+    # Keep generator-only fields outside the MBWR audit's pinned parser.
+    source = path.read_text(encoding='utf-8')
+    coefficients = {}
+    for block in re.findall(r'gendatadb\((.*?)^\s*\)', source, re.M | re.S):
+        ident = re.search(r'\bident\s*=\s*"([^"]+)"', block)[1]
+        array = re.search(r'\bant\s*=\s*\(/(.*?)/\)', block, re.S)
+        values = [0.0, 0.0, 0.0]
+        if array:
+            values = [float(value.strip().replace('D', 'e').replace('d', 'e'))
+                      for value in array[1].replace('&', '').split(',')]
+            if len(values) != 3:
+                raise ValueError(f'{ident}: expected three Antoine coefficients')
+        coefficients[ident] = values
+    return coefficients
 
 
 def generate():
@@ -54,6 +63,7 @@ def generate():
     )
     compiled_path = ROOT / 'src/compdatadb.f90'
     general, heat_capacity = compiled_components(compiled_path)
+    antoine = compiled_antoine_coefficients(compiled_path)
     for path in inputs:
         data = json.loads(path.read_text(encoding="utf-8"))
         baseline = general[data['ident']]
@@ -75,7 +85,7 @@ def generate():
             "mu_dipole: " + number(baseline.get('mu_dipole', 0.0)),
             "q_quadrupole: " + number(baseline.get('q_quadrupole', 0.0)),
             "psat_code: " + str(int(baseline.get('psatcode', 2))),
-            "antoine: [" + ", ".join(map(number, baseline['ant'])) + "]",
+            "antoine: [" + ", ".join(map(number, antoine[data['ident']])) + "]",
             "antoine_t_min: " + number(baseline.get('Tantmin', 0.0)),
             "antoine_t_max: " + number(baseline.get('Tantmax', 0.0)),
             "cp_type: " + str(int(cp['cptype']) if cp else 0),

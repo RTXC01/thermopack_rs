@@ -4,7 +4,7 @@ use thermopack_rs::state_functions::StateSpec;
 use thermopack_rs::thermo_model::{CubicInitOptions, ThermoModel, TwoPhaseState};
 use thermopack_rs::{Cubic, CubicKind, Phase};
 
-fn bench_ns<F: FnMut(usize) -> f64>(name: &str, rounds: usize, iters: usize, mut f: F) {
+fn bench_ns<F: FnMut(usize) -> f64>(name: &str, rounds: usize, iters: usize, mut f: F) -> f64 {
     let mut acc = 0.0;
     for i in 0..(iters / 10).max(5) {
         acc += f(i);
@@ -26,10 +26,11 @@ fn bench_ns<F: FnMut(usize) -> f64>(name: &str, rounds: usize, iters: usize, mut
     samples.sort_by(f64::total_cmp);
     let median = samples[rounds / 2];
     println!(
-        "{name}: median={median:.1} ns (min={:.1}, max={:.1}) checksum={checksum:.6e}",
+        "{name}: median={median:.1} ns (min={:.1}, max={:.1}) checksum={checksum:.12e}",
         samples[0],
         samples[rounds - 1]
     );
+    checksum
 }
 
 fn main() {
@@ -39,14 +40,15 @@ fn main() {
     let z3 = [0.5, 0.3, 0.2];
     let z2 = [0.6, 0.4];
 
-    // 1. Direct Cubic vs generic ThermoModel::thermo (PR C1,C2,C3)
+    // 1. Direct Cubic vs generic ThermoModel::thermo and scalar volume (PR C1,C2,C3)
     let cubic = Cubic::new(CubicKind::PengRobinson, &["C1", "C2", "C3"]).unwrap();
     let tm_pr = ThermoModel::from_eos(cubic.clone()).unwrap();
 
-    bench_ns(
-        "direct_cubic_pr_3comp_thermo",
+    let thermo_iters = (50_000 / scale).max(10);
+    let ck_direct_stack = bench_ns(
+        "direct_cubic_pr_3comp_thermo_stack",
         rounds,
-        (50_000 / scale).max(10),
+        thermo_iters,
         |i| {
             let t = 280.0 + (i % 40) as f64;
             let p = 2.0e6 + (i % 25) as f64 * 2.0e5;
@@ -65,24 +67,67 @@ fn main() {
         },
     );
 
-    bench_ns(
-        "thermo_model_pr_3comp_thermo",
+    let ck_direct_vec = bench_ns(
+        "direct_cubic_pr_3comp_thermo_vec",
         rounds,
-        (50_000 / scale).max(10),
+        thermo_iters,
         |i| {
             let t = 280.0 + (i % 40) as f64;
             let p = 2.0e6 + (i % 25) as f64 * 2.0e5;
-            let res = black_box(&tm_pr)
-                .thermo(black_box(t), black_box(p), black_box(&z3), Phase::Vapor)
+            let st = black_box(&cubic)
+                .prepare(black_box(t), black_box(&z3))
                 .unwrap();
-            res.ln_phi[0] + res.dlnphi_dt[1] * 100.0 + res.dlnphi_dp[2] * 1.0e6 + res.dlnphi_dn[4]
+            let v = st.volume(black_box(p), Phase::Vapor).unwrap();
+            let mut lnf = vec![0.0; 3];
+            let mut dt = vec![0.0; 3];
+            let mut dp = vec![0.0; 3];
+            let mut dn = vec![0.0; 9];
+            st.ln_fugacity_tp_into(p, v, &mut lnf).unwrap();
+            st.fugacity_derivatives_into(v, &mut dt, &mut dp, &mut dn)
+                .unwrap();
+            lnf[0] + dt[1] * 100.0 + dp[2] * 1.0e6 + dn[4]
         },
     );
 
-    bench_ns(
+    let ck_facade_thermo = bench_ns("thermo_model_pr_3comp_thermo", rounds, thermo_iters, |i| {
+        let t = 280.0 + (i % 40) as f64;
+        let p = 2.0e6 + (i % 25) as f64 * 2.0e5;
+        let res = black_box(&tm_pr)
+            .thermo(black_box(t), black_box(p), black_box(&z3), Phase::Vapor)
+            .unwrap();
+        res.ln_phi[0] + res.dlnphi_dt[1] * 100.0 + res.dlnphi_dp[2] * 1.0e6 + res.dlnphi_dn[4]
+    });
+    assert_eq!(
+        ck_direct_stack.to_bits(),
+        ck_direct_vec.to_bits(),
+        "stack vs vec direct cubic thermo checksum mismatch"
+    );
+    assert_eq!(
+        ck_direct_stack.to_bits(),
+        ck_facade_thermo.to_bits(),
+        "direct vs ThermoModel::thermo checksum mismatch"
+    );
+
+    let vol_iters = (100_000 / scale).max(10);
+    let ck_direct_vol = bench_ns(
+        "direct_cubic_pr_3comp_volume_scalar",
+        rounds,
+        vol_iters,
+        |i| {
+            let t = 280.0 + (i % 40) as f64;
+            let p = 2.0e6 + (i % 25) as f64 * 2.0e5;
+            black_box(&cubic)
+                .prepare(black_box(t), black_box(&z3))
+                .unwrap()
+                .volume(black_box(p), Phase::Vapor)
+                .unwrap()
+        },
+    );
+
+    let ck_facade_vol = bench_ns(
         "thermo_model_pr_3comp_volume_scalar",
         rounds,
-        (100_000 / scale).max(10),
+        vol_iters,
         |i| {
             let t = 280.0 + (i % 40) as f64;
             let p = 2.0e6 + (i % 25) as f64 * 2.0e5;
@@ -90,6 +135,11 @@ fn main() {
                 .volume_tp_value(black_box(t), black_box(p), black_box(&z3), Phase::Vapor)
                 .unwrap()
         },
+    );
+    assert_eq!(
+        ck_direct_vol.to_bits(),
+        ck_facade_vol.to_bits(),
+        "direct vs ThermoModel::volume_tp_value checksum mismatch"
     );
 
     bench_ns(

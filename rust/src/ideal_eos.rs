@@ -4,6 +4,8 @@
 //! `Sideal_Vn`, `Hideal_mix`, `TP_Sideal_mix`) and `src/eoslibinit.f90` (`init_ideal_eos`).
 //! Copyright thermotools and Contributors. Apache-2.0.
 
+use std::borrow::Cow;
+
 use crate::component::{component, ideal_component};
 use crate::eosdata::PropertyContribution;
 use crate::error::positive;
@@ -467,7 +469,7 @@ impl IdealEos {
     }
 }
 
-pub(crate) fn normalize_composition(z: &[f64], expected_nc: usize) -> Result<Vec<f64>> {
+pub(crate) fn normalize_composition(z: &[f64], expected_nc: usize) -> Result<Cow<'_, [f64]>> {
     if z.len() != expected_nc || z.iter().any(|&zi| !zi.is_finite() || zi < 0.0) {
         return Err(Error::InvalidInput(
             "finite non-negative composition matching the model required",
@@ -475,5 +477,9 @@ pub(crate) fn normalize_composition(z: &[f64], expected_nc: usize) -> Result<Vec
     }
     let sum: f64 = z.iter().sum();
     positive(sum, "composition sum")?;
-    Ok(z.iter().map(|&zi| zi / sum).collect())
+    if sum == 1.0 {
+        Ok(Cow::Borrowed(z))
+    } else {
+        Ok(Cow::Owned(z.iter().map(|&zi| zi / sum).collect()))
+    }
 }

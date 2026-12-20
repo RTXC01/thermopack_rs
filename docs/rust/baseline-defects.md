@@ -839,9 +839,20 @@ identified the following upstream Fortran defects:
    absent from the feed, then fills the right-hand side with its fugacity
    derivative. Native `ThermoModel::dnv_dx` also zeros the two right-hand sides
    for that component so its vapor inventory stays fixed.
+10. `src/speed_of_sound.f90` (`singlePhaseSpeedOfSound`, `twoPhaseSpeedOfSound`,
+    `speed_of_sound_TV`): divides by `moleWeight(z)` (mass per real mole) while
+    forming `v`, `dv/dP`, `dv/dT`, and `dP/dV` on the apparent-feed mole basis.
+    When `ApparentComposition` changes the total mole count (`sum(ne) != sum(z)`),
+    the acoustic speed is mis-scaled by `sqrt(sum(ne)/sum(z))`. Native
+    `ThermoModel::{single_phase_speed_of_sound,two_phase_speed_of_sound,speed_of_sound_tv}`
+    uses consistent mass per apparent mole (`sum(ne_i * M_i) / sum(z_j)`) so
+    apparent-mode sound equals the physical real-state sound speed, while
+    `ThermoModel::mole_weight` retains `eos::moleWeight`'s mass-per-real-mole
+    definition.
 
 Defects 1, 2, 4, 5, and 7 are verified live and fail-closed against
 `.reference/thermopack.dll` in `tools/rust_port/validate_thermo_model_engine.py`
-(with negative parser self-tests under `python` and `python -O`), and defects
-1–9 are verified in `tests/thermo_model_engine.rs`. See
+(including an independent 3x3 legacy-vs-physical check and mutation-style
+negative self-test for defect 1 under both `python` and `python -O`), and
+defects 1–10 are verified in `tests/thermo_model_engine.rs`. See
 [thermo-model-engine.md](thermo-model-engine.md).

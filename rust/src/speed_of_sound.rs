@@ -37,7 +37,7 @@ impl ThermoModel {
         let dt_dp = -s.dp / s.dt;
         let dv_dp_s = v.dp + v.dt * dt_dp;
         if dv_dp_s < 0.0 && dv_dp_s.is_finite() {
-            let mw_kg = self.molar_mass_kg_per_mol(z)?;
+            let mw_kg = self.molar_mass_per_apparent_mol_kg(z)?;
             positive(mw_kg, "molar mass")?;
             let c2 = -(v.value * v.value) / (mw_kg * dv_dp_s);
             if c2.is_finite() && c2 > 0.0 {
@@ -80,7 +80,7 @@ impl ThermoModel {
         };
 
         if dp_dv < 0.0 {
-            let mw_kg = self.molar_mass_kg_per_mol(state.feed)?;
+            let mw_kg = self.molar_mass_per_apparent_mol_kg(state.feed)?;
             positive(mw_kg, "molar mass")?;
             let c2 = -dp_dv * v * v / mw_kg;
             if c2.is_finite() && c2 > 0.0 {
@@ -121,7 +121,7 @@ impl ThermoModel {
         let dp_dv_s = p_tv.dp_dv + p_tv.dp_dt * dt_dv;
         if dp_dv_s < 0.0 && dp_dv_s.is_finite() {
             let rho = total / v;
-            let mw_kg = self.molar_mass_kg_per_mol(&x)?;
+            let mw_kg = self.molar_mass_per_apparent_mol_kg(&x)?;
             positive(mw_kg, "molar mass")?;
             let dp_drho = -v * dp_dv_s / (rho * mw_kg);
             if dp_drho.is_finite() && dp_drho > 0.0 {

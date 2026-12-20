@@ -231,15 +231,86 @@ def verify_defect_pressure_res_dpdt(stdout):
         )
 
 
+RGAS_DEFAULT = 8.31446261815324
+
+
+def _solve_3x3_last_component(m, rhs):
+    """Independently solve a 3x3 linear system M * x = rhs via partial-pivoting elimination."""
+    a = [[float(m[r][c]) for c in range(3)] + [float(rhs[r])] for r in range(3)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(a[r][col]))
+        if abs(a[piv][col]) <= 0.0 or not math.isfinite(a[piv][col]):
+            raise RuntimeError("Singular 3x3 matrix in solid SOS verification")
+        a[col], a[piv] = a[piv], a[col]
+        diag = a[col][col]
+        for r in range(col + 1, 3):
+            factor = a[r][col] / diag
+            for c in range(col, 4):
+                a[r][c] -= factor * a[col][c]
+    x = [0.0, 0.0, 0.0]
+    for r in range(2, -1, -1):
+        s = a[r][3] - sum(a[r][c] * x[c] for c in range(r + 1, 3))
+        x[r] = s / a[r][r]
+    if not all(math.isfinite(val) for val in x):
+        raise RuntimeError("Non-finite solution in solid SOS verification")
+    return x[2]
+
+
+def _independent_solid_sos(
+    t, p, beta_f, xf_s, mw,
+    dlnphi_dt, dlnphi_dp, dlnphi_dn, ds_fl_dt, v_fl, dv_fl_dt, dv_fl_dp,
+    dlnphis_dt, dlnphis_dp, ds_sol_dt, v_sol, dv_sol_dt, dv_sol_dp,
+    use_legacy_dvsdt,
+):
+    m00 = 1.0 / (xf_s * beta_f) - 1.0 / beta_f + dlnphi_dn / beta_f
+    m01 = t * (dlnphi_dt - dlnphis_dt)
+    m02 = p * (dlnphi_dp - dlnphis_dp)
+    m11 = -(t * (beta_f * ds_fl_dt + (1.0 - beta_f) * ds_sol_dt)) / RGAS_DEFAULT
+    v_mix = beta_f * v_fl + (1.0 - beta_f) * v_sol
+    dv_dp = beta_f * dv_fl_dp + (1.0 - beta_f) * dv_sol_dp
+    dv_dt = dv_sol_dt if use_legacy_dvsdt else (beta_f * dv_fl_dt + (1.0 - beta_f) * dv_sol_dt)
+    m12 = p * dv_dt / RGAS_DEFAULT
+    m22 = p * p * dv_dp / (RGAS_DEFAULT * t)
+    mat = [
+        [m00, m01, m02],
+        [m01, m11, m12],
+        [m02, m12, m22],
+    ]
+    x2 = _solve_3x3_last_component(mat, [0.0, 0.0, p / (RGAS_DEFAULT * t)])
+    dp_dv = p * x2
+    c2 = -1000.0 * dp_dv * v_mix * v_mix / mw
+    if not (math.isfinite(c2) and c2 > 0.0):
+        raise RuntimeError(f"Non-positive squared solid SOS: {c2!r}")
+    return math.sqrt(c2)
+
+
 def verify_defect_solid_sos_dvdt(stdout):
     lines = [ln.strip().split() for ln in stdout.splitlines() if ln.strip().startswith("DEFECT_SOLID_SOS")]
-    if len(lines) != 1 or len(lines[0]) != 3:
+    if len(lines) != 1 or len(lines[0]) != 20:
         raise RuntimeError(f"Unexpected DEFECT_SOLID_SOS output: {stdout!r}")
-    sos, fluid_dvdt = float(lines[0][1]), float(lines[0][2])
-    if not (math.isfinite(sos) and math.isfinite(fluid_dvdt)):
+    vals = [float(tok) for tok in lines[0][1:]]
+    if not all(math.isfinite(x) for x in vals):
         raise RuntimeError("Non-finite DEFECT_SOLID_SOS values")
-    if sos <= 0.0 or abs(fluid_dvdt) < 1.0e-8:
-        raise RuntimeError(f"Expected positive solid SOS and non-zero fluid dvdt, got sos={sos}, dvdt={fluid_dvdt}")
+    sos_actual = vals[0]
+    args = vals[1:]
+    if sos_actual <= 0.0:
+        raise RuntimeError(f"Expected positive solid SOS, got {sos_actual}")
+    sos_legacy = _independent_solid_sos(*args, use_legacy_dvsdt=True)
+    sos_physical = _independent_solid_sos(*args, use_legacy_dvsdt=False)
+    separation = abs(sos_legacy - sos_physical)
+    if separation <= 1.0e-2 * max(sos_legacy, sos_physical):
+        raise RuntimeError(
+            f"Legacy and physical solid SOS are not separated: legacy={sos_legacy}, physical={sos_physical}"
+        )
+    if abs(sos_actual - sos_legacy) > 1.0e-8 * sos_legacy:
+        raise RuntimeError(
+            f"Observed solid SOS ({sos_actual}) does not match legacy defect formula ({sos_legacy}); "
+            f"physical={sos_physical}"
+        )
+    if abs(sos_actual - sos_physical) <= 1.0e-2 * max(sos_actual, sos_physical):
+        raise RuntimeError(
+            f"Observed solid SOS ({sos_actual}) is indistinguishable from physical fix ({sos_physical})"
+        )
 
 
 def verify_defect_meos_ref_state(stdout_default, stdout_iir):
@@ -327,9 +398,21 @@ def self_test():
     must_reject(verify_defect_pressure_res_dpdt, "DEFECT_PRESSURE_RES_DPDT nan 100.0 90.0\n")
     verify_defect_pressure_res_dpdt("DEFECT_PRESSURE_RES_DPDT -3200.0 100.0 90.0\n")
 
-    must_reject(verify_defect_solid_sos_dvdt, "DEFECT_SOLID_SOS 0.0 1.0e-5\n")
-    must_reject(verify_defect_solid_sos_dvdt, "DEFECT_SOLID_SOS 200.0 nan\n")
-    verify_defect_solid_sos_dvdt("DEFECT_SOLID_SOS 210.0 1.0e-5\n")
+    # Mutation-style negative test for DEFECT_SOLID_SOS: construct a physically valid 19-scalar state,
+    # confirm the legacy buggy value passes, and confirm substituting the corrected physical value fails.
+    synth_args = [
+        205.0, 2.0e6, 2.0 / 3.0, 0.85, 42.408,
+        1.5e-2, -2.0e-7, -0.4, 45.0, 7.5e-4, 1.2e-5, -4.0e-10,
+        2.5e-2, 1.0e-8, 50.0, 2.8e-5, 2.0e-8, -5.0e-12,
+    ]
+    synth_legacy = _independent_solid_sos(*synth_args, use_legacy_dvsdt=True)
+    synth_physical = _independent_solid_sos(*synth_args, use_legacy_dvsdt=False)
+    tail = " ".join(repr(v) for v in synth_args)
+    verify_defect_solid_sos_dvdt(f"DEFECT_SOLID_SOS {synth_legacy!r} {tail}\n")
+    must_reject(verify_defect_solid_sos_dvdt, f"DEFECT_SOLID_SOS {synth_physical!r} {tail}\n")
+    must_reject(verify_defect_solid_sos_dvdt, f"DEFECT_SOLID_SOS 0.0 {tail}\n")
+    must_reject(verify_defect_solid_sos_dvdt, f"DEFECT_SOLID_SOS nan {tail}\n")
+    must_reject(verify_defect_solid_sos_dvdt, "DEFECT_SOLID_SOS 93.33 1.2e-5\n")
 
     must_reject(verify_defect_meos_ref_state, "DEFECT_MEOS_DEFAULT 100.0\n", "DEFECT_MEOS_IIR 200.0\n")
     must_reject(verify_defect_meos_ref_state, "DEFECT_MEOS_DEFAULT nan\n", "DEFECT_MEOS_IIR nan\n")

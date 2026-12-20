@@ -2528,3 +2528,345 @@ fn typed_errors_and_pr8_boundaries() {
         Err(Error::InvalidInput(_))
     ));
 }
+
+#[test]
+fn init_thermo_keeps_alpha_and_kij_references_independent() {
+    let t = 330.0;
+    let p = 2.0e6;
+    let z = [0.6, 0.4];
+
+    let default_both = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        kij_ref: Some("DEFAULT"),
+        alpha_ref: Some("DEFAULT"),
+        ..ThermoInitOptions::new("PR", "C1,CO2")
+    })
+    .unwrap();
+    let v_default = default_both
+        .volume_tp_value(t, p, &z, Phase::Vapor)
+        .unwrap();
+
+    // Pinned Fortran init_thermo: PR C1/CO2, alpha=TWU, kij_ref=DEFAULT, alpha_ref=tcPR.
+    let separate_refs = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        kij_ref: Some("DEFAULT"),
+        alpha_ref: Some("tcPR"),
+        ..ThermoInitOptions::new("PR", "C1,CO2")
+    })
+    .unwrap();
+    let v_separate = separate_refs
+        .volume_tp_value(t, p, &z, Phase::Vapor)
+        .unwrap();
+
+    // alpha_ref alone must not leak into binary interactions or volume translation.
+    let alpha_only = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        kij_ref: None,
+        alpha_ref: Some("tcPR"),
+        ..ThermoInitOptions::new("PR", "C1,CO2")
+    })
+    .unwrap();
+    let v_alpha_only = alpha_only.volume_tp_value(t, p, &z, Phase::Vapor).unwrap();
+
+    assert!(
+        (v_default - 1.310_510_067_610_958_9e-3).abs() < 1.0e-12,
+        "v_default={v_default:.16e}"
+    );
+    assert!(
+        (v_separate - 1.312_766_923_269_045_1e-3).abs() < 1.0e-12,
+        "v_separate={v_separate:.16e}"
+    );
+    assert!(
+        (v_alpha_only - v_separate).abs() < 1.0e-15,
+        "alpha_ref leaked into kij/translation: v_alpha_only={v_alpha_only:.16e} vs {v_separate:.16e}"
+    );
+    assert!(
+        (v_separate - v_default).abs() > 1.0e-6,
+        "tcPR alpha_ref must differ from DEFAULT alpha_ref"
+    );
+
+    // Full tcPR enables volume translation and tcPR interactions, so it differs from alpha-only tcPR.
+    let full_tcpr = ThermoModel::init_tc_pr("C1,CO2", None, None).unwrap();
+    let v_tcpr = full_tcpr.volume_tp_value(t, p, &z, Phase::Vapor).unwrap();
+    assert!((v_tcpr - v_separate).abs() > 1.0e-6);
+
+    // Verify PR-PENELOUX also honors alpha_ref independently from kij_ref.
+    let pen_def = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        kij_ref: Some("DEFAULT"),
+        alpha_ref: Some("DEFAULT"),
+        ..ThermoInitOptions::new("PR-PENELOUX", "C1,CO2")
+    })
+    .unwrap();
+    let pen_tcpr_alpha = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        kij_ref: Some("DEFAULT"),
+        alpha_ref: Some("tcPR"),
+        ..ThermoInitOptions::new("PR-PENELOUX", "C1,CO2")
+    })
+    .unwrap();
+    let vp_def = pen_def.volume_tp_value(t, p, &z, Phase::Vapor).unwrap();
+    let vp_tcpr = pen_tcpr_alpha
+        .volume_tp_value(t, p, &z, Phase::Vapor)
+        .unwrap();
+    assert!((vp_tcpr - vp_def).abs() > 1.0e-6);
+}
+
+#[test]
+fn init_cubic_and_init_thermo_rk_default_alpha_match_direct_rk() {
+    let t = 330.0;
+    let p = 2.0e6;
+    let z = [0.6, 0.4];
+
+    let rk_cubic = ThermoModel::init_cubic("C1,CO2", "RK", CubicInitOptions::default()).unwrap();
+    let rk_thermo = ThermoModel::init_thermo(ThermoInitOptions::new("RK", "C1,CO2")).unwrap();
+    let rk_direct = Cubic::new(CubicKind::RedlichKwong, &["C1", "CO2"]).unwrap();
+    let srk_cubic = ThermoModel::init_cubic("C1,CO2", "SRK", CubicInitOptions::default()).unwrap();
+
+    let v_cubic = rk_cubic.volume_tp_value(t, p, &z, Phase::Vapor).unwrap();
+    let v_thermo = rk_thermo.volume_tp_value(t, p, &z, Phase::Vapor).unwrap();
+    let v_direct = rk_direct
+        .prepare(t, &z)
+        .unwrap()
+        .volume(p, Phase::Vapor)
+        .unwrap();
+    let v_srk = srk_cubic.volume_tp_value(t, p, &z, Phase::Vapor).unwrap();
+
+    assert!(
+        (v_cubic - 1.318_335_008_341_946_6e-3).abs() < 1.0e-12,
+        "v_cubic={v_cubic:.16e}"
+    );
+    assert!((v_cubic - v_thermo).abs() < 1.0e-15);
+    assert!((v_cubic - v_direct).abs() < 1.0e-15);
+    assert!(
+        (v_srk - 1.322_550_130_311_689_9e-3).abs() < 1.0e-12,
+        "v_srk={v_srk:.16e}"
+    );
+    assert!((v_cubic - v_srk).abs() > 1.0e-6);
+
+    // Concrete cubic kind stays RedlichKwong while eos_id follows eosdata.f90 (cbSRK).
+    assert_eq!(
+        rk_cubic.eos().as_cubic().unwrap().kind(),
+        CubicKind::RedlichKwong
+    );
+    assert_eq!(rk_cubic.eos_id(), thermopack_rs::eosdata::EosId::Srk);
+
+    // Explicitly requesting a non-Classic alpha on RK overrides the RK default identically across
+    // init_cubic, init_thermo, and direct Cubic::with_options.
+    let rk_twu_cubic = ThermoModel::init_cubic(
+        "C1,CO2",
+        "RK",
+        CubicInitOptions {
+            alpha: "TWU",
+            ..CubicInitOptions::default()
+        },
+    )
+    .unwrap();
+    let rk_twu_thermo = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        ..ThermoInitOptions::new("RK", "C1,CO2")
+    })
+    .unwrap();
+    let rk_twu_direct = Cubic::with_options(
+        CubicKind::RedlichKwong,
+        &["C1", "CO2"],
+        thermopack_rs::CubicOptions {
+            alpha: Some(thermopack_rs::AlphaCorrelation::Twu),
+            ..thermopack_rs::CubicOptions::default()
+        },
+    )
+    .unwrap();
+    let v_rk_twu_cubic = rk_twu_cubic
+        .volume_tp_value(t, p, &z, Phase::Vapor)
+        .unwrap();
+    let v_rk_twu_thermo = rk_twu_thermo
+        .volume_tp_value(t, p, &z, Phase::Vapor)
+        .unwrap();
+    let v_rk_twu_direct = rk_twu_direct
+        .prepare(t, &z)
+        .unwrap()
+        .volume(p, Phase::Vapor)
+        .unwrap();
+    assert!((v_rk_twu_cubic - v_rk_twu_thermo).abs() < 1.0e-15);
+    assert!((v_rk_twu_cubic - v_rk_twu_direct).abs() < 1.0e-15);
+    assert!((v_rk_twu_cubic - v_cubic).abs() > 1.0e-6);
+}
+
+#[test]
+fn replace_eos_rebuilds_metadata_and_validates_apparent_atomically() {
+    use thermopack_rs::eosdata::EosId;
+
+    let mut model = ThermoModel::init_cubic("C1,CO2", "PR", CubicInitOptions::default()).unwrap();
+    assert_eq!(model.eos_id(), EosId::Pr);
+    assert!((model.mole_weight(&[1.0, 0.0]).unwrap() - 16.0425).abs() < 1.0e-3);
+
+    // Replace PR C1/CO2 with Ideal CO2/C1: metadata and molar masses must update atomically.
+    let ideal_rev = IdealEos::new(&["CO2", "C1"]).unwrap();
+    model.replace_eos(ideal_rev).unwrap();
+    assert_eq!(model.eos_id(), EosId::Ideal);
+    assert_eq!(model.components()[0].ident, "CO2");
+    assert_eq!(model.components()[1].ident, "C1");
+    assert!((model.mole_weight(&[1.0, 0.0]).unwrap() - 44.01).abs() < 1.0e-2);
+    let v_id = model
+        .volume_tp_value(300.0, 1.0e6, &[1.0, 0.0], Phase::Vapor)
+        .unwrap();
+    assert!((v_id - R * 300.0 / 1.0e6).abs() < 1.0e-15);
+
+    // With an active apparent map (nc=2, nce=3), dimension-changing replacement must fail atomically.
+    let mut app_model =
+        ThermoModel::init_cubic("C1,N2,CO2", "SRK", CubicInitOptions::default()).unwrap();
+    let mut app = ApparentComposition::with_ncsym(2, 3, 1).unwrap();
+    app.set_v_stoich(0, 0, 1.0).unwrap();
+    app.set_v_stoich(1, 1, 1.0).unwrap();
+    app.set_v_stoich(1, 2, 1.0).unwrap();
+    app_model.set_apparent(app).unwrap();
+    let v_before = app_model
+        .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
+        .unwrap();
+
+    let bad_replacement = IdealEos::new(&["C1", "CO2"]).unwrap();
+    assert!(matches!(
+        app_model.replace_eos(bad_replacement),
+        Err(Error::InvalidInput(_))
+    ));
+    // Original state must remain completely intact after rejected replacement.
+    assert_eq!(app_model.eos_id(), EosId::Srk);
+    assert_eq!(app_model.num_real_components(), 3);
+    assert_eq!(app_model.num_components(), 2);
+    let v_after_err = app_model
+        .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
+        .unwrap();
+    assert!((v_after_err - v_before).abs() < 1.0e-15);
+
+    // Matching nce=3 replacement succeeds while preserving the apparent map.
+    app_model
+        .replace_eos(IdealEos::new(&["C1", "N2", "CO2"]).unwrap())
+        .unwrap();
+    assert_eq!(app_model.eos_id(), EosId::Ideal);
+    assert_eq!(app_model.num_real_components(), 3);
+    assert_eq!(app_model.num_components(), 2);
+    let v_id_app = app_model
+        .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
+        .unwrap();
+    assert!((v_id_app - 1.4 * R * 330.0 / 2.0e6).abs() < 1.0e-14);
+}
+
+#[test]
+fn apparent_mode_speed_of_sound_matches_real_state_tp_tv_and_two_phase() {
+    let t = 330.0;
+    let p = 2.0e6;
+    let z_app = [0.6, 0.4];
+    let z_real = [0.6 / 1.4, 0.4 / 1.4, 0.4 / 1.4];
+
+    let build_app = || {
+        let mut app = ApparentComposition::with_ncsym(2, 3, 1).unwrap();
+        app.set_v_stoich(0, 0, 1.0).unwrap();
+        app.set_v_stoich(1, 1, 1.0).unwrap();
+        app.set_v_stoich(1, 2, 1.0).unwrap();
+        app
+    };
+
+    // 1. Ideal C1/N2/CO2: apparent TP and TV sound speeds match exact real-state speed of sound.
+    let real_id = ThermoModel::init_ideal("C1,N2,CO2", None).unwrap();
+    let mut app_id = ThermoModel::init_ideal("C1,N2,CO2", None).unwrap();
+    app_id.set_apparent(build_app()).unwrap();
+
+    let c_real_id = real_id
+        .single_phase_speed_of_sound(t, p, &z_real, Phase::Vapor)
+        .unwrap();
+    let c_app_id_tp = app_id
+        .single_phase_speed_of_sound(t, p, &z_app, Phase::Vapor)
+        .unwrap();
+    let v_app_id = app_id.volume_tp_value(t, p, &z_app, Phase::Vapor).unwrap();
+    let c_app_id_tv = app_id.speed_of_sound_tv(t, v_app_id, &z_app).unwrap();
+    // Non-unit apparent mole scaling must also be invariant.
+    let c_app_id_tv_2x = app_id
+        .speed_of_sound_tv(t, 2.0 * v_app_id, &[1.2, 0.8])
+        .unwrap();
+
+    assert!(
+        (c_app_id_tp - c_real_id).abs() < 1.0e-11,
+        "ideal apparent TP={c_app_id_tp} vs real={c_real_id}"
+    );
+    assert!(
+        (c_app_id_tv - c_real_id).abs() < 1.0e-11,
+        "ideal apparent TV={c_app_id_tv} vs real={c_real_id}"
+    );
+    assert!((c_app_id_tv_2x - c_real_id).abs() < 1.0e-11);
+
+    // 2. PR C1/N2/CO2: apparent TP and TV sound speeds match real-state speed of sound.
+    let real_pr = ThermoModel::init_cubic("C1,N2,CO2", "PR", CubicInitOptions::default()).unwrap();
+    let mut app_pr =
+        ThermoModel::init_cubic("C1,N2,CO2", "PR", CubicInitOptions::default()).unwrap();
+    app_pr.set_apparent(build_app()).unwrap();
+
+    let c_real_pr = real_pr
+        .single_phase_speed_of_sound(t, p, &z_real, Phase::Vapor)
+        .unwrap();
+    let c_app_pr_tp = app_pr
+        .single_phase_speed_of_sound(t, p, &z_app, Phase::Vapor)
+        .unwrap();
+    let v_app_pr = app_pr.volume_tp_value(t, p, &z_app, Phase::Vapor).unwrap();
+    let c_app_pr_tv = app_pr.speed_of_sound_tv(t, v_app_pr, &z_app).unwrap();
+
+    assert!(
+        (c_app_pr_tp - c_real_pr).abs() < 1.0e-10,
+        "PR apparent TP={c_app_pr_tp} vs real={c_real_pr}"
+    );
+    assert!(
+        (c_app_pr_tv - c_real_pr).abs() < 1.0e-10,
+        "PR apparent TV={c_app_pr_tv} vs real={c_real_pr}"
+    );
+
+    // 3. Two-phase PR C1/C3 under 1:2 apparent stoichiometry (1 apparent mole of C3 = 2 real moles):
+    //    both phases represent the exact same physical VLE state, so two_phase_speed_of_sound must match.
+    let real_2ph = ThermoModel::init_cubic("C1,C3", "PR", CubicInitOptions::default()).unwrap();
+    let z2_real = [0.5, 0.5];
+    let flash = real_2ph
+        .eos()
+        .as_cubic()
+        .unwrap()
+        .tp_flash(240.0, 2.5e6, &z2_real)
+        .unwrap();
+    let state_real = TwoPhaseState::from_flash(&flash);
+    assert_eq!(state_real.phase, PhaseFlag::TwoPhase);
+    let c_2ph_real = real_2ph.two_phase_speed_of_sound(&state_real).unwrap();
+
+    // Map real moles [n0, n1] -> apparent moles [n0, n1 / 2].
+    let mut app_2ph = ThermoModel::init_cubic("C1,C3", "PR", CubicInitOptions::default()).unwrap();
+    let mut app_map = ApparentComposition::with_ncsym(2, 2, 1).unwrap();
+    app_map.set_v_stoich(0, 0, 1.0).unwrap();
+    app_map.set_v_stoich(1, 1, 2.0).unwrap();
+    app_2ph.set_apparent(app_map).unwrap();
+
+    let n_tot_app = z2_real[0] + 0.5 * z2_real[1];
+    let z_app_2 = [z2_real[0] / n_tot_app, 0.5 * z2_real[1] / n_tot_app];
+    let nv_app_tot = state_real.beta_v * (state_real.y[0] + 0.5 * state_real.y[1]);
+    let nl_app_tot = state_real.beta_l * (state_real.x[0] + 0.5 * state_real.x[1]);
+    let beta_v_app = nv_app_tot / n_tot_app;
+    let beta_l_app = nl_app_tot / n_tot_app;
+    let y_app = [
+        state_real.beta_v * state_real.y[0] / nv_app_tot,
+        state_real.beta_v * 0.5 * state_real.y[1] / nv_app_tot,
+    ];
+    let x_app = [
+        state_real.beta_l * state_real.x[0] / nl_app_tot,
+        state_real.beta_l * 0.5 * state_real.x[1] / nl_app_tot,
+    ];
+    let state_app = TwoPhaseState {
+        temperature: state_real.temperature,
+        pressure: state_real.pressure,
+        feed: &z_app_2,
+        x: &x_app,
+        y: &y_app,
+        beta_v: beta_v_app,
+        beta_l: beta_l_app,
+        phase: PhaseFlag::TwoPhase,
+        phase_overrides: None,
+    };
+    let c_2ph_app = app_2ph.two_phase_speed_of_sound(&state_app).unwrap();
+    assert!(
+        (c_2ph_app - c_2ph_real).abs() < 1.0e-8 * c_2ph_real,
+        "2-phase apparent={c_2ph_app} vs real={c_2ph_real}"
+    );
+}

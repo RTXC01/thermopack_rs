@@ -897,6 +897,64 @@ impl Cubic {
         Ok(model)
     }
 
+    /// Construct a cubic model with independent alpha and binary-interaction references
+    /// matching `eoslibinit::init_thermo` / `init_thermopack`.
+    ///
+    /// Unlike [`Cubic::with_options`], `alpha_reference` applies only to alpha correlation
+    /// parameter lookup and never alters binary interaction lookup, excess-Gibbs lookup,
+    /// or volume-translation activation/parameters.
+    pub(crate) fn with_thermo_references(
+        kind: CubicKind,
+        names: &[&str],
+        mixing_rule: crate::excess_gibbs::MixingRule,
+        alpha: crate::AlphaCorrelation,
+        alpha_reference: &str,
+        kij_reference: &str,
+        volume_translation: bool,
+    ) -> Result<Self> {
+        fn truncate(s: &str) -> &str {
+            let mut end = s.len().min(100);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        }
+        let alpha_ref = truncate(alpha_reference);
+        let kij_ref = truncate(kij_reference);
+        let mut model = Self::new_with_references(kind, names, alpha, alpha_ref, kij_ref, false)?;
+        if volume_translation {
+            model.enable_volume_translation("DEFAULT")?;
+        }
+        if mixing_rule.is_excess_gibbs() {
+            if matches!(
+                mixing_rule,
+                crate::excess_gibbs::MixingRule::HuronVidal1
+                    | crate::excess_gibbs::MixingRule::HuronVidal2
+                    | crate::excess_gibbs::MixingRule::Nrtl
+                    | crate::excess_gibbs::MixingRule::HvWongSandler
+            ) {
+                model.kij.fill(0.0);
+                model.lij.fill(0.0);
+                model.rebuild_pairs();
+            }
+            let comp_idents: Vec<&str> = model.components.iter().map(|c| c.ident).collect();
+            let database_eos = if kind == CubicKind::RedlichKwong {
+                "SRK"
+            } else {
+                kind.name()
+            };
+            model.excess_gibbs = Some(crate::excess_gibbs::ExcessGibbsMixture::new(
+                &comp_idents,
+                mixing_rule,
+                database_eos,
+                Some(kij_ref),
+                &model.kij,
+            )?);
+            model.mixing_rule = mixing_rule;
+        }
+        Ok(model)
+    }
+
     /// Construct a cubic base model for CPA with CPA-specific excess Gibbs
     /// initialization (`"CPA-SRK"` / `"CPA-PR"`).
     pub(crate) fn new_cpa_base(

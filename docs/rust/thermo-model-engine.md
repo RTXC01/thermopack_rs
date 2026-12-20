@@ -28,13 +28,19 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
     and zero global mutable state.
   - `ThermoModel` owning the active EOS, component metadata, optional
     `ApparentComposition`, optional SRK fallback cubic (`alternative_cubic`),
-    solver bounds, phase discrimination method, and `redefine_critical_parameters`
-    hook.
+    solver bounds, phase discrimination method, atomic `replace_eos` (which
+    rebuilds all EOS-dependent metadata and validates `ApparentComposition`
+    compatibility without leaving cached fields stale), and
+    `redefine_critical_parameters` hook.
   - `eoslibinit` constructors (`init_thermo`, `init_cubic`, `init_cubic_pseudo`,
     `init_tc_pr`, `init_quantum_cubic`, `init_vtpr`, `init_umr`, `init_cpa`,
     `init_pcsaft`, `init_saftvrmie`, `init_quantum_saftvrmie`, `init_extcsp`,
     `init_lee_kesler`, `init_multiparameter`, `init_pets`, `init_ljs`,
-    `init_lj`, `init_ideal`).
+    `init_lj`, `init_ideal`), keeping `alpha_ref` and `kij_ref` strictly
+    independent in `init_thermo` and applying the Redlich–Kwong alpha law by
+    default for `"RK"` in both `init_thermo` and `init_cubic` (while `eos_id()`
+    aliases `RedlichKwong` to `EosId::Srk` because `eosdata.f90` defines no
+    `cbRK` sub-index; `as_cubic().unwrap().kind()` preserves `CubicKind::RedlichKwong`).
   - Generic `eostv` / `single_phase` TV entry points (`fres_ne_tv`, `fres_tv`,
     `fres_vvv_tv`, `fideal_ne_tv`, `fideal_tv`, `pressure_tv`,
     `baseline_pressure_tv`, `internal_energy_tv`, `free_energy_tv`,
@@ -48,8 +54,9 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
     `critical_param`, `mole_weight`, `comp_mole_weight`, `psat_est_pure`,
     `ideal_enthalpy_single`, `ideal_entropy_single`, `ideal_gibbs_single`, and
     `two_phase_{specific_volume,enthalpy,entropy,internal_energy}`).
-  - Single-preparation cubic fast paths for `thermo`, `zfac`, `enthalpy`, and
-    `entropy` when `apparent` is unset.
+  - Single-preparation cubic fast paths for `thermo`, `zfac`, `enthalpy`,
+    `entropy`, and zero-allocation borrowed-slice normalization (`Cow<'_, [f64]>`)
+    for exactly-normalized compositions when `apparent` is unset.
 - **`rust/src/state_functions.rs`**: All 8 Michelsen `StateSpec` matrices
   (`Tp`, `Ph`, `Ps`, `Uv`, `Tv`, `Pv`, `Sv`, `Th`, both full and `simple_matrix`)
   via `get_state_func_matrix` / `get_state_func`, plus `dhdt_two_phase`,
@@ -101,10 +108,12 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
       discrimination methods, overrides, `pseudo`, `pseudo_safe`, water helpers,
       `calcLnPhiOffset`, `wilsonK`, `wilsonKi`, and composition predicates.
   - **5 fail-closed live upstream defect probes** verified directly against the
-    compiled Fortran library (with positive/negative parser self-tests under both
-    `python` and `python -O`):
+    compiled Fortran library (with positive/negative and mutation-style parser
+    self-tests under both `python` and `python -O`):
     1. `eostv::pressure(..., contribution=PROP_RESIDUAL)` omitting `P_res/T` in `dPdT`.
-    2. `speed_of_sound::solidSpeedOfSound` using `dvsdt` for fluid `dvdt`.
+    2. `speed_of_sound::solidSpeedOfSound` using `dvsdt` for fluid `dvdt`
+       (independently solving both legacy and physical 3x3 solid-fluid acoustic
+       systems from raw probe derivatives to distinguish the defect from its fix).
     3. `eoslibinit::init_multiparameter` dead-code `str_eq(meos, "MEOS")` ref-state check.
     4. `single_component::enthalpy_single`/`entropy_single` MBWR `_id` variable-overwrite
        and `MBWR_Sres` pressure-response sign defects.
@@ -118,7 +127,13 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
   - Centered finite-difference verification of physical `PROP_RESIDUAL` `dPdT`,
     `PROP_IDEAL` `entropy_tvp`, `F_VVV`, all 4 `uv_derivatives_two_phase`
     (including `dv_dp_u`/`dv_dt_u`), and end-to-end `ApparentComposition`
-    through `ThermoModel`.
+    through `ThermoModel` (including apparent ideal TP fugacity/Gibbs `dP`,
+    mapped Lee–Kesler mole basis, inactive phase-split RHS zeroing, and
+    consistent mass-per-apparent-mole acoustic speed in TP, TV, and two-phase
+    modes).
+  - Constructor/state regressions for independent `alpha_ref`/`kij_ref`,
+    default `"RK"` alpha selection across `init_cubic`/`init_thermo`/`Cubic::new`,
+    and atomic `replace_eos` metadata rebuilding + apparent-map validation.
   - Typed-error verification of PR 8 / PR 9 / PR 10 boundaries.
 
 ## Explicit Boundaries & Later-Milestone Dependencies
@@ -151,18 +166,24 @@ Isolated release run via `cargo bench --bench thermo_model_engine` (`[profile.re
 
 | Benchmark | Median (ns) | Min (ns) | Max (ns) | Checksum |
 |---|---:|---:|---:|---:|
-| `direct_cubic_pr_3comp_thermo` | 443.5 | 430.8 | 474.7 | `1.411575e4` |
-| `thermo_model_pr_3comp_thermo` | 627.6 | 579.8 | 647.1 | `1.411575e4` |
-| `thermo_model_pr_3comp_volume_scalar` | 446.7 | 411.3 | 514.6 | `4.799051e1` |
-| `thermo_model_pr_3comp_enthalpy` | 1256.2 | 1123.0 | 1387.9 | `-4.291972e9` |
-| `thermo_model_pr_3comp_speed_of_sound` | 2216.8 | 2061.6 | 2735.2 | `1.437203e7` |
-| `thermo_model_srk_2comp_pressure_tv` | 1070.5 | 1014.1 | 1121.8 | `2.865294e6` |
-| `thermo_model_ideal_3comp_speed_of_sound` | 229.3 | 207.9 | 253.1 | `7.276113e7` |
-| `thermo_model_cpa_2comp_fres_tv` | 5960.0 | 5675.1 | 6435.9 | `-2.124903e4` |
-| `thermo_model_pcsaft_2comp_fres_tv` | 2413.3 | 2398.6 | 2463.8 | `-1.326573e4` |
-| `thermo_model_meos_c3_speed_of_sound_tv` | 2159.0 | 1947.7 | 2550.3 | `1.233709e7` |
-| `state_functions_pr_3comp_sv_matrix` | 6490.4 | 5927.5 | 7738.5 | `1.659800e5` |
-| `speed_of_sound_pr_3comp_two_phase` | 7189.8 | 6371.2 | 7832.5 | `3.193233e6` |
-| `consistency_srk_3comp` | 9965.2 | 9892.9 | 10860.0 | `6.948554e-6` |
+| `direct_cubic_pr_3comp_thermo_stack` | 424.3 | 397.6 | 454.8 | `1.411575455869e4` |
+| `direct_cubic_pr_3comp_thermo_vec` | 586.4 | 523.2 | 645.0 | `1.411575455869e4` |
+| `thermo_model_pr_3comp_thermo` | 584.3 | 550.0 | 640.9 | `1.411575455869e4` |
+| `direct_cubic_pr_3comp_volume_scalar` | 282.3 | 266.1 | 283.9 | `4.799050913197e1` |
+| `thermo_model_pr_3comp_volume_scalar` | 309.0 | 301.2 | 322.7 | `4.799050913197e1` |
+| `thermo_model_pr_3comp_enthalpy` | 1149.2 | 1113.2 | 1171.1 | `-4.291972074429e9` |
+| `thermo_model_pr_3comp_speed_of_sound` | 2216.6 | 2094.1 | 2425.6 | `1.437203184215e7` |
+| `thermo_model_srk_2comp_pressure_tv` | 1211.4 | 1126.3 | 1324.7 | `2.865294348036e6` |
+| `thermo_model_ideal_3comp_speed_of_sound` | 137.6 | 121.5 | 158.4 | `7.276113039994e7` |
+| `thermo_model_cpa_2comp_fres_tv` | 5830.5 | 5722.9 | 6023.2 | `-2.124903253657e4` |
+| `thermo_model_pcsaft_2comp_fres_tv` | 2379.9 | 2364.9 | 2463.8 | `-1.326573340577e4` |
+| `thermo_model_meos_c3_speed_of_sound_tv` | 1857.8 | 1812.1 | 1871.3 | `1.233709113231e7` |
+| `state_functions_pr_3comp_sv_matrix` | 5252.6 | 4991.0 | 6495.1 | `1.659800408946e5` |
+| `speed_of_sound_pr_3comp_two_phase` | 5462.0 | 5397.8 | 5608.5 | `3.193232856520e6` |
+| `consistency_srk_3comp` | 9764.2 | 9281.1 | 9994.3 | `6.948554313563e-6` |
 
-Direct `Cubic` and generic `ThermoModel` produce bit-identical checksums (`1.411575e4`) on the 3-component PR fugacity + full derivative workload, with sub-microsecond generic dispatch (`627.6 ns` vs `443.5 ns`).
+### Ownership vs. Static-Dispatch Breakdown
+
+- **Bit-identical outputs**: `direct_cubic_pr_3comp_thermo_stack`, `direct_cubic_pr_3comp_thermo_vec`, and `thermo_model_pr_3comp_thermo` assert bit-identical checksums (`1.411575455869e4`); `direct_cubic_pr_3comp_volume_scalar` and `thermo_model_pr_3comp_volume_scalar` assert bit-identical checksums (`4.799050913197e1`).
+- **Allocation vs. dispatch**: With zero-allocation `Cow<'_, [f64]>` borrowing on exactly-normalized compositions, generic `ThermoModel::thermo` (`584.3 ns`) matches direct `Cubic` allocating the same owned `Vec<f64>` output buffers (`586.4 ns`). The ~160 ns delta against stack-buffered `direct_cubic_pr_3comp_thermo_stack` (`424.3 ns`) is owned-buffer allocation (`TpFugacityResult`'s four `Vec<f64>` fields), not `ThermoEos` enum dispatch.
+- **Zero-allocation scalar path**: On `volume_tp_value` vs direct `Cubic::prepare().volume()`, generic dispatch plus composition validation and apparent-mode check adds `~26.7 ns` (`309.0 ns` vs `282.3 ns`, down from `446.7 ns` prior to the `Cow` borrow fast path). Adding a separate caller-buffered `ThermoModel::thermo_into` API is intentionally deferred so PR 7 keeps a minimal, stable generic API surface while direct `Cubic::{ln_fugacity_tp_into,fugacity_derivatives_into}` remains available for allocation-free cubic inner loops.

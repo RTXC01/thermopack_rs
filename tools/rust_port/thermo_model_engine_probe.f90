@@ -26,7 +26,7 @@ program thermo_model_engine_probe
        getJouleThompsonCoeff, dpdt_twoPhase
   use speed_of_sound, only: singlePhaseSpeedOfSound, twoPhaseSpeedOfSound, &
        sound_velocity_2ph, speed_of_sound_TV, solidSpeedOfSound
-  use solideos, only: solid_init
+  use solideos, only: solid_init, solid_thermo, solid_entropy, solid_specificVolume
   use tp_solver, only: twoPhaseTPflash
   use thermo_utils, only: guessPhase, guessPhaseTV, isWaterComponent, &
        waterComponentFraction, calcLnPhiOffset, wilsonK, wilsonKdiff, wilsonKi, &
@@ -39,6 +39,7 @@ program thermo_model_engine_probe
   integer :: ph_out, g1, g2, g3, g4, g5, gt1, gt2, gt3, gt4, is_w1, is_1, is_2, mc_idx
   logical :: is_srk, is_pr, is_saft, res_flag, simple_flag
   real :: t, p, v, rho, zf, h, dhdt, dhdp, hr, dhrdt, dhrdp, s, dsdt, dsdp
+  real :: lnf_s, lnf_st, lnf_sp, s_sol, ds_sol_dt, v_sol, dv_sol_dt, dv_sol_dp
   real :: sr, dsrdt, dsrdp, gr, dgrdt, dgrdp, dvdt, dvdp, drhodt, drhodp, dzdt, dzdp
   real :: sos, sos_tv, mw, cmw, psat_est, tci, pci, oi, vci, tnbi
   real :: hid, dhid, sid, dsidt, dsidp, gid, dgidt, dgidp
@@ -102,7 +103,7 @@ program thermo_model_engine_probe
     else if (trim(init_kind) == 'solid_sos_dvdt') then
       call init_cubic('CO2,N2', 'PR')
       call solid_init('CO2')
-      allocate(z(2), x(2), xs(2))
+      allocate(z(2), x(2), xs(2), lnfug(2), lnfugt(2), lnfugp(2), lnfugx(2, 2))
       z = (/ 0.90, 0.10 /)
       x = (/ 0.85, 0.15 /)
       xs = (/ 1.0, 0.0 /)
@@ -110,8 +111,16 @@ program thermo_model_engine_probe
       t = 205.0
       p = 2.0e6
       sos = solidSpeedOfSound(t, p, z, beta_f, x, xs, VAPPH)
+      call solid_thermo(t, p, xs, lnf_s, lnf_st, lnf_sp)
+      call solid_entropy(t, p, xs, s_sol, ds_sol_dt)
+      call solid_specificVolume(t, p, xs, v_sol, dv_sol_dt, dv_sol_dp)
+      call thermo(t, p, x, VAPPH, lnfug, lnfugt=lnfugt, lnfugp=lnfugp, lnfugx=lnfugx)
+      call entropy(t, p, x, VAPPH, s, dsdt=dsdt)
       call specificVolume(t, p, x, VAPPH, v, dvdt=dvdt, dvdp=dvdp)
-      write(*,'(A,2(1X,ES25.16E3))') 'DEFECT_SOLID_SOS', sos, dvdt
+      mw = moleWeight(z)
+      write(*,'(A,19(1X,ES25.16E3))') 'DEFECT_SOLID_SOS', sos, t, p, beta_f, x(1), mw, &
+           lnfugt(1), lnfugp(1), lnfugx(1, 1), dsdt, v, dvdt, dvdp, &
+           lnf_st, lnf_sp, ds_sol_dt, v_sol, dv_sol_dt, dv_sol_dp
       stop
     else if (trim(init_kind) == 'meos_ref_state_dead_code') then
       call init_multiparameter('C3', 'NIST_MEOS', 'DEFAULT')

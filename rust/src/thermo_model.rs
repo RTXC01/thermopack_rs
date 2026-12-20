@@ -12,6 +12,8 @@
 //! Copyright thermotools and Contributors. Apache-2.0.
 
 use crate::component::component;
+use std::borrow::Cow;
+
 use crate::eosdata::{
     EosDescriptor, EosFamily, EosId, PhaseDiscriminationMethod, PhaseFlag, PropertyContribution,
     lookup_eos_descriptor,
@@ -342,6 +344,11 @@ pub enum ThermoEos {
 
 impl ThermoEos {
     /// Canonical [`EosId`] corresponding to this variant and its configuration.
+    ///
+    /// Note: Fortran's `src/eosdata.f90` defines no separate sub-index for Redlich–Kwong
+    /// (`RK`), storing it as `cbSRK` (`EosId::Srk`) with the RK alpha correlation.
+    /// Inspect `self.as_cubic().map(Cubic::kind)` to distinguish `CubicKind::RedlichKwong`
+    /// from `CubicKind::SoaveRedlichKwong`.
     pub fn eos_id(&self) -> EosId {
         match self {
             Self::Cubic(m) => match m.kind() {
@@ -706,22 +713,22 @@ impl ThermoModel {
         let eos_upper = eos_trim.to_ascii_uppercase();
 
         let mut model = if eos_upper == "RK" {
-            let alpha_corr = if options.alpha.eq_ignore_ascii_case("CLASSIC") {
+            let alpha_corr = if options.alpha.trim().eq_ignore_ascii_case("CLASSIC") {
                 AlphaCorrelation::RedlichKwong
             } else {
                 AlphaCorrelation::from_name(options.alpha)?
             };
             let mixing_rule = parse_mixing_rule(options.mixing)?;
-            let mut cubic = Cubic::with_options(
+            let alpha_ref = options.alpha_ref.unwrap_or("DEFAULT");
+            let kij_ref = options.kij_ref.unwrap_or("DEFAULT");
+            let mut cubic = Cubic::with_thermo_references(
                 CubicKind::RedlichKwong,
                 &comps,
-                CubicOptions {
-                    alpha: Some(alpha_corr),
-                    parameter_reference: options.kij_ref.unwrap_or("DEFAULT"),
-                    volume_translation: false,
-                    mixing_rule,
-                    wong_sandler: None,
-                },
+                mixing_rule,
+                alpha_corr,
+                alpha_ref,
+                kij_ref,
+                false,
             )?;
             if let Some(s) = options.b_exponent {
                 cubic.set_b_exponent(s)?;
@@ -735,16 +742,16 @@ impl ThermoModel {
             };
             let mixing_rule = parse_mixing_rule(options.mixing)?;
             let alpha_corr = AlphaCorrelation::from_name(options.alpha)?;
-            let mut cubic = Cubic::with_options(
+            let alpha_ref = options.alpha_ref.unwrap_or("DEFAULT");
+            let kij_ref = options.kij_ref.unwrap_or("DEFAULT");
+            let mut cubic = Cubic::with_thermo_references(
                 kind,
                 &comps,
-                CubicOptions {
-                    alpha: Some(alpha_corr),
-                    parameter_reference: options.kij_ref.unwrap_or("DEFAULT"),
-                    volume_translation: true,
-                    mixing_rule,
-                    wong_sandler: None,
-                },
+                mixing_rule,
+                alpha_corr,
+                alpha_ref,
+                kij_ref,
+                true,
             )?;
             if let Some(s) = options.b_exponent {
                 cubic.set_b_exponent(s)?;
@@ -764,17 +771,16 @@ impl ThermoModel {
                     };
                     let mixing_rule = parse_mixing_rule(options.mixing)?;
                     let alpha_corr = AlphaCorrelation::from_name(options.alpha)?;
-                    let param_ref = options.kij_ref.or(options.alpha_ref).unwrap_or("DEFAULT");
-                    let mut cubic = Cubic::with_options(
+                    let alpha_ref = options.alpha_ref.unwrap_or("DEFAULT");
+                    let kij_ref = options.kij_ref.unwrap_or("DEFAULT");
+                    let mut cubic = Cubic::with_thermo_references(
                         kind,
                         &comps,
-                        CubicOptions {
-                            alpha: Some(alpha_corr),
-                            parameter_reference: param_ref,
-                            volume_translation: false,
-                            mixing_rule,
-                            wong_sandler: None,
-                        },
+                        mixing_rule,
+                        alpha_corr,
+                        alpha_ref,
+                        kij_ref,
+                        false,
                     )?;
                     if let Some(s) = options.b_exponent {
                         cubic.set_b_exponent(s)?;
@@ -893,6 +899,10 @@ impl ThermoModel {
             } else {
                 let alpha_corr = if is_quantum || is_tcpr {
                     AlphaCorrelation::Twu
+                } else if kind == CubicKind::RedlichKwong
+                    && options.alpha.trim().eq_ignore_ascii_case("CLASSIC")
+                {
+                    AlphaCorrelation::RedlichKwong
                 } else {
                     AlphaCorrelation::from_name(options.alpha)?
                 };
@@ -1272,10 +1282,30 @@ impl ThermoModel {
         &self.eos
     }
 
-    /// Mutable reference to the underlying EOS.
-    #[inline]
-    pub fn eos_mut(&mut self) -> &mut ThermoEos {
-        &mut self.eos
+    /// Atomically replace the active EOS while rebuilding all EOS-dependent metadata
+    /// (`eos_id`, `components`, `ljs_ideal`, `nph`, `alternative_cubic`, temperature bounds)
+    /// and validating any active [`ApparentComposition`].
+    ///
+    /// If an apparent composition map is active and its real-species dimension `nce` does not
+    /// match the replacement EOS, this returns [`Error::InvalidInput`] without modifying `self`.
+    pub fn replace_eos(&mut self, eos: impl Into<ThermoEos>) -> Result<()> {
+        let replacement = Self::from_eos(eos)?;
+        if let Some(app) = &self.apparent
+            && app.nce() != replacement.components.len()
+        {
+            return Err(Error::InvalidInput(
+                "apparent composition real species count does not match replacement EOS",
+            ));
+        }
+        self.eos = replacement.eos;
+        self.eos_id = replacement.eos_id;
+        self.components = replacement.components;
+        self.ljs_ideal = replacement.ljs_ideal;
+        self.nph = replacement.nph;
+        self.t_min = replacement.t_min;
+        self.t_max = replacement.t_max;
+        self.alternative_cubic = replacement.alternative_cubic;
+        Ok(())
     }
 
     /// Consume the engine and return the underlying EOS.
@@ -1519,7 +1549,7 @@ impl ThermoModel {
 
     /// Mixture molar mass [g/mol] matching `eos::moleWeight` / `single_phase::TP_CalcMw`.
     pub fn mole_weight(&self, z: &[f64]) -> Result<f64> {
-        let ne = self.apparent_to_real_moles(z)?;
+        let ne = self.apparent_to_real_moles_cow(z)?;
         let n_moles: f64 = ne.iter().sum();
         if n_moles <= 0.0 || !n_moles.is_finite() {
             return Err(Error::InvalidInput("positive total mole number required"));
@@ -1540,14 +1570,29 @@ impl ThermoModel {
             .ok_or(Error::InvalidInput("component index out of bounds"))
     }
 
-    /// Mixture molar mass in [kg/mol] for acoustic formulas (or `1.0` for reduced LJTS).
-    pub(crate) fn molar_mass_kg_per_mol(&self, z: &[f64]) -> Result<f64> {
+    /// Mixture mass per apparent mole in kg/(apparent mol) for acoustic formulas
+    /// (or `1.0` for reduced LJTS).
+    ///
+    /// When apparent composition is inactive (`ne == z`), this equals `mole_weight(z) * 1e-3`.
+    /// When apparent composition is active, `specific_volume`, `entropy`, and `two_phase_speed_of_sound`
+    /// operate per apparent mole of feed `z`, so the consistent acoustic mass basis is
+    /// `sum_i (ne_i * M_i) / sum_j z_j * 1e-3`.
+    pub(crate) fn molar_mass_per_apparent_mol_kg(&self, z: &[f64]) -> Result<f64> {
+        let ne = self.apparent_to_real_moles_cow(z)?;
         match &self.eos {
-            ThermoEos::Multiparameter(m) if m.gas_constant() == 1.0 => {
-                let _ = self.apparent_to_real_moles(z)?;
-                Ok(m.molar_mass())
+            ThermoEos::Multiparameter(m) if m.gas_constant() == 1.0 => Ok(m.molar_mass()),
+            _ => {
+                let n_app: f64 = z.iter().sum();
+                if n_app <= 0.0 || !n_app.is_finite() {
+                    return Err(Error::InvalidInput("positive total mole number required"));
+                }
+                let mass_g: f64 = ne
+                    .iter()
+                    .zip(&self.components)
+                    .map(|(ni, c)| ni * c.molar_mass)
+                    .sum();
+                Ok(mass_g / n_app * 1.0e-3)
             }
-            _ => Ok(self.mole_weight(z)? * 1.0e-3),
         }
     }
 
@@ -2631,6 +2676,9 @@ impl ThermoModel {
         positive(t, "temperature")?;
         positive(p, "pressure")?;
         let x = normalize_composition(z, self.num_components())?;
+        if self.apparent.is_none() {
+            return self.real_molar_volume_tp(t, p, &x, phase);
+        }
         let ne = self.apparent_to_real_moles(&x)?;
         let sumne: f64 = ne.iter().sum();
         positive(sumne, "total moles")?;
@@ -3569,8 +3617,12 @@ impl ThermoModel {
     // -------------------------------------------------------------------------
 
     pub(crate) fn apparent_to_real_moles(&self, n: &[f64]) -> Result<Vec<f64>> {
+        self.apparent_to_real_moles_cow(n).map(Cow::into_owned)
+    }
+
+    pub(crate) fn apparent_to_real_moles_cow<'a>(&self, n: &'a [f64]) -> Result<Cow<'a, [f64]>> {
         if let Some(app) = &self.apparent {
-            app.apparent_to_real_mole_numbers(n)
+            app.apparent_to_real_mole_numbers(n).map(Cow::Owned)
         } else {
             let nc = self.components.len();
             if n.len() != nc || n.iter().any(|&ni| !ni.is_finite() || ni < 0.0) {
@@ -3578,7 +3630,7 @@ impl ThermoModel {
                     "finite non-negative mole numbers matching the model required",
                 ));
             }
-            Ok(n.to_vec())
+            Ok(Cow::Borrowed(n))
         }
     }
 

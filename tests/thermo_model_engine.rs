@@ -2772,6 +2772,59 @@ fn init_cubic_selects_special_modes_within_the_fortran_reference_field() {
 }
 
 #[test]
+fn init_cubic_selects_excess_gibbs_references_within_the_fortran_field() {
+    let init = |comps, mixing, parameter_reference: &str| {
+        ThermoModel::init_cubic(
+            comps,
+            "PR",
+            CubicInitOptions {
+                mixing,
+                parameter_reference,
+                ..CubicInitOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let at_limit = format!("tcPR/{}/Hemmingsen2011", "q".repeat(80));
+    let past_limit = format!("tcPR/{}/Hemmingsen2011", "q".repeat(81));
+    let volume = |reference: &str| {
+        init("H2O,MEG", "HV1", reference)
+            .volume_tp_value(500.0, 2.0e6, &[0.57, 0.43], Phase::Vapor)
+            .unwrap()
+    };
+    assert_eq!(at_limit.len(), 100);
+    assert!((volume(&at_limit) - 1.682_377_044_661_443e-3).abs() < 1.0e-12);
+    assert_eq!(past_limit.len(), 101);
+    assert!((volume(&past_limit) - 1.705_783_922_482_476e-3).abs() < 1.0e-12);
+
+    let at_limit = format!("DEFAULT/{}/dicko2012", "q".repeat(82));
+    let past_limit = format!("DEFAULT/{}/dicko2012", "q".repeat(83));
+    assert_eq!(at_limit.len(), 100);
+    assert_eq!(past_limit.len(), 101);
+    for (reference, expected_kij, expected_volume) in [
+        (&at_limit, 0.075, 1.397_004_682_923_703e-3),
+        (&past_limit, 0.0, 1.383_818_881_749_518e-3),
+    ] {
+        let model = init("C3,H2S", "NRTL", reference);
+        let mixture = model
+            .eos()
+            .as_cubic()
+            .unwrap()
+            .excess_gibbs
+            .as_ref()
+            .unwrap();
+        for pair in &mixture.pairs[1..3] {
+            assert_eq!(pair.kij, expected_kij);
+            assert_eq!(pair.has_record, expected_kij != 0.0);
+        }
+        let volume = model
+            .volume_tp_value(380.0, 2.0e6, &[0.43, 0.57], Phase::Vapor)
+            .unwrap();
+        assert!((volume - expected_volume).abs() < 1.0e-12);
+    }
+}
+
+#[test]
 fn init_cubic_and_init_thermo_rk_default_alpha_match_direct_rk() {
     let t = 330.0;
     let p = 2.0e6;

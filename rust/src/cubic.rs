@@ -913,7 +913,9 @@ impl Cubic {
         volume_translation: bool,
     ) -> Result<Self> {
         fn truncate(s: &str) -> &str {
-            let mut end = s.len().min(100);
+            // ref_len in thermopack_constants.f90, used by init_thermopack.
+            const REF_LEN: usize = 40;
+            let mut end = s.len().min(REF_LEN);
             while !s.is_char_boundary(end) {
                 end -= 1;
             }

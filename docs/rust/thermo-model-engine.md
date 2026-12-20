@@ -182,8 +182,20 @@ Isolated release run via `cargo bench --bench thermo_model_engine` (`[profile.re
 | `speed_of_sound_pr_3comp_two_phase` | 5462.0 | 5397.8 | 5608.5 | `3.193232856520e6` |
 | `consistency_srk_3comp` | 9764.2 | 9281.1 | 9994.3 | `6.948554313563e-6` |
 
-### Ownership vs. Static-Dispatch Breakdown
+### Benchmark output and allocations
 
-- **Bit-identical outputs**: `direct_cubic_pr_3comp_thermo_stack`, `direct_cubic_pr_3comp_thermo_vec`, and `thermo_model_pr_3comp_thermo` assert bit-identical checksums (`1.411575455869e4`); `direct_cubic_pr_3comp_volume_scalar` and `thermo_model_pr_3comp_volume_scalar` assert bit-identical checksums (`4.799050913197e1`).
-- **Allocation vs. dispatch**: With zero-allocation `Cow<'_, [f64]>` borrowing on exactly-normalized compositions, generic `ThermoModel::thermo` (`584.3 ns`) matches direct `Cubic` allocating the same owned `Vec<f64>` output buffers (`586.4 ns`). The ~160 ns delta against stack-buffered `direct_cubic_pr_3comp_thermo_stack` (`424.3 ns`) is owned-buffer allocation (`TpFugacityResult`'s four `Vec<f64>` fields), not `ThermoEos` enum dispatch.
-- **Zero-allocation scalar path**: On `volume_tp_value` vs direct `Cubic::prepare().volume()`, generic dispatch plus composition validation and apparent-mode check adds `~26.7 ns` (`309.0 ns` vs `282.3 ns`, down from `446.7 ns` prior to the `Cow` borrow fast path). Adding a separate caller-buffered `ThermoModel::thermo_into` API is intentionally deferred so PR 7 keeps a minimal, stable generic API surface while direct `Cubic::{ln_fugacity_tp_into,fugacity_derivatives_into}` remains available for allocation-free cubic inner loops.
+The three fugacity benchmarks assert bit-identical aggregate checksums
+(`1.411575455869e4`), as do the two scalar-volume benchmarks (`4.799050913197e1`).
+The independent review also compared each fugacity result and all derivatives
+across 200 distinct input pairs and found bit-identical outputs.
+
+All five paths allocate the same `Cubic::prepare` buffer. On the exactly
+normalized benchmark inputs, the facade borrows the composition slice. The
+stack fugacity path writes into caller-provided arrays, and the two owned-output
+paths each allocate four result vectors. Allocation instrumentation counted
+one, five, and five allocations per call for stack, direct Vec, and facade
+fugacity, respectively, and one per call for each scalar-volume path.
+
+The table measures complete calls, including cubic preparation, composition
+validation, and output handling. The timing varies across runs, so these
+measurements cannot isolate a static-dispatch cost.

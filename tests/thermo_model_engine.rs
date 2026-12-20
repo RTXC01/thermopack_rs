@@ -2613,6 +2613,43 @@ fn init_thermo_keeps_alpha_and_kij_references_independent() {
 }
 
 #[test]
+fn init_thermo_limits_each_cubic_reference_to_its_fortran_field() {
+    let prefix = "x".repeat(40);
+    let alpha_ref = format!("{prefix}/tcPR");
+    let model = ThermoModel::init_thermo(ThermoInitOptions {
+        alpha: "TWU",
+        alpha_ref: Some(&alpha_ref),
+        kij_ref: Some("DEFAULT"),
+        ..ThermoInitOptions::new("PR", "C1,CO2")
+    })
+    .unwrap();
+    let volume = model
+        .volume_tp_value(330.0, 2.0e6, &[0.6, 0.4], Phase::Vapor)
+        .unwrap();
+    assert!((volume - 1.310_510_067_610_958_9e-3).abs() < 1.0e-12);
+
+    let kij_ref = format!("{prefix}/tcPR-ENGINEERING");
+    let limited = ThermoModel::init_thermo(ThermoInitOptions {
+        kij_ref: Some(&kij_ref),
+        ..ThermoInitOptions::new("PR", "H2O,O2")
+    })
+    .unwrap();
+    let default = ThermoModel::init_thermo(ThermoInitOptions::new("PR", "H2O,O2")).unwrap();
+    let kij = |model: &ThermoModel| model.eos().as_cubic().unwrap().kij(0, 1).unwrap();
+    assert_eq!(kij(&limited), kij(&default));
+    let cubic = ThermoModel::init_cubic(
+        "H2O,O2",
+        "PR",
+        CubicInitOptions {
+            parameter_reference: &kij_ref,
+            ..CubicInitOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(kij(&cubic), -0.26);
+}
+
+#[test]
 fn init_cubic_and_init_thermo_rk_default_alpha_match_direct_rk() {
     let t = 330.0;
     let p = 2.0e6;

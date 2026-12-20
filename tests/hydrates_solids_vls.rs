@@ -1546,6 +1546,208 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
             Err(Error::NotConverged(_)) => {}
             Err(other) => panic!("expected certified fluid or NotConverged, got {other:?}"),
         }
+
+        // Recoverable initial fluid TP NotConverged: PR CO2/C1/H2O, CO2 solid, 208 K, 3 MPa,
+        // z=[0.5293166847806758, 0.47058322857781665, 0.00010008664150747434].
+        // Raw fluid tp_flash fails to converge, yet vls_tp_flash recovers the exact
+        // invariant V+L+S tie triangle [0.549945, 0.0001, 0.449955].
+        let z_rec = [
+            0.529_316_684_780_675_8,
+            0.470_583_228_577_816_65,
+            0.000_100_086_641_507_474_34,
+        ];
+        assert!(
+            matches!(
+                seos_h2o.fluid().tp_flash(t_c, p_c, &z_rec),
+                Err(Error::NotConverged(_))
+            ),
+            "expected raw fluid tp_flash to return NotConverged on recoverable VLS probe"
+        );
+        let rec = seos_h2o.vls_tp_flash(t_c, p_c, &z_rec).unwrap();
+        assert_eq!(rec.phases.len(), 3);
+        let pv_rec = rec
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Vapor)
+            .unwrap();
+        let pl_rec = rec
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Liquid)
+            .unwrap();
+        let ps_rec = rec
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Solid)
+            .unwrap();
+        assert_close("recoverable beta_v", pv_rec.fraction, 0.549_945, 1e-6, 1e-7);
+        assert_close("recoverable beta_l", pl_rec.fraction, 0.000_1, 1e-6, 1e-9);
+        assert_close("recoverable beta_s", ps_rec.fraction, 0.449_955, 1e-6, 1e-7);
+        assert!(rec.fugacity_residual < 1e-11);
+        assert!(rec.mass_balance_residual < 1e-13);
+
+        // Canonical Vapor/Liquid phase identities across a disappearance sweep of beta_L
+        // (1e-4 down to 1e-12) plus the exact 1e-8 probe: C1-rich dilute vapor
+        // (~4.32438e-4 m^3/mol) must remain Vapor and H2O-rich dense liquid
+        // (~2.02333e-5 m^3/mol) must remain Liquid through property aggregation & stability.
+        let y_inv = ref_y.as_ref().unwrap();
+        let x_inv = ref_x.as_ref().unwrap();
+        let sweep_feeds: Vec<(&str, [f64; 3], f64)> = vec![
+            (
+                "exact z_bl=1e-8",
+                [
+                    0.529_369_528_558_229_6,
+                    0.470_630_286_900_672_55,
+                    1.845_410_977_830_181_9e-7,
+                ],
+                1.0e-8,
+            ),
+            (
+                "sweep bl=1e-4",
+                [
+                    (0.55 - 0.55e-4) * y_inv[0] + 1.0e-4 * x_inv[0] + (0.45 - 0.45e-4),
+                    (0.55 - 0.55e-4) * y_inv[1] + 1.0e-4 * x_inv[1],
+                    (0.55 - 0.55e-4) * y_inv[2] + 1.0e-4 * x_inv[2],
+                ],
+                1.0e-4,
+            ),
+            (
+                "sweep bl=1e-6",
+                [
+                    (0.55 - 0.55e-6) * y_inv[0] + 1.0e-6 * x_inv[0] + (0.45 - 0.45e-6),
+                    (0.55 - 0.55e-6) * y_inv[1] + 1.0e-6 * x_inv[1],
+                    (0.55 - 0.55e-6) * y_inv[2] + 1.0e-6 * x_inv[2],
+                ],
+                1.0e-6,
+            ),
+            (
+                "sweep bl=1e-10",
+                [
+                    (0.55 - 0.55e-10) * y_inv[0] + 1.0e-10 * x_inv[0] + (0.45 - 0.45e-10),
+                    (0.55 - 0.55e-10) * y_inv[1] + 1.0e-10 * x_inv[1],
+                    (0.55 - 0.55e-10) * y_inv[2] + 1.0e-10 * x_inv[2],
+                ],
+                1.0e-10,
+            ),
+            (
+                "sweep bl=1e-12",
+                [
+                    (0.55 - 0.55e-12) * y_inv[0] + 1.0e-12 * x_inv[0] + (0.45 - 0.45e-12),
+                    (0.55 - 0.55e-12) * y_inv[1] + 1.0e-12 * x_inv[1],
+                    (0.55 - 0.55e-12) * y_inv[2] + 1.0e-12 * x_inv[2],
+                ],
+                1.0e-12,
+            ),
+        ];
+        for (label, z_sw, bl_exp) in sweep_feeds {
+            let fl = seos_h2o.vls_tp_flash(t_c, p_c, &z_sw).unwrap();
+            assert_eq!(fl.phases.len(), 3, "{label} must be 3-phase V+L+S");
+            let pv = fl
+                .phases
+                .iter()
+                .find(|p| p.phase == VlsPhase::Vapor)
+                .unwrap();
+            let pl = fl
+                .phases
+                .iter()
+                .find(|p| p.phase == VlsPhase::Liquid)
+                .unwrap();
+            assert!(
+                pv.composition[1] > 0.8 && pl.composition[2] > 0.99,
+                "{label} inverted vapor/liquid labels: V={:?} L={:?}",
+                pv.composition,
+                pl.composition
+            );
+            assert_close(&format!("{label} beta_l"), pl.fraction, bl_exp, 1e-4, 0.0);
+            let vv = seos_h2o
+                .fluid()
+                .tp_fugacity(t_c, p_c, &pv.composition, Phase::Vapor, false)
+                .unwrap()
+                .volume;
+            let vl = seos_h2o
+                .fluid()
+                .tp_fugacity(t_c, p_c, &pl.composition, Phase::Liquid, false)
+                .unwrap()
+                .volume;
+            assert!(
+                vv > 4.0e-4 && vl < 3.0e-5 && vv > vl,
+                "{label} unexpected phase volumes vV={vv} vL={vl}"
+            );
+            let v_mp = seos_h2o.mp_specific_volume(t_c, p_c, &fl.phases).unwrap();
+            let h_mp = seos_h2o.mp_enthalpy(t_c, p_c, &fl.phases).unwrap();
+            let s_mp = seos_h2o.mp_entropy(t_c, p_c, &fl.phases).unwrap();
+            assert!(v_mp.is_finite() && v_mp > 2.0e-4 && h_mp.is_finite() && s_mp.is_finite());
+            assert!(fl.fugacity_residual < 1e-9 && fl.mass_balance_residual < 1e-13);
+        }
+
+        // Small positive vapor fraction (5e-13), exact vapor-free L+S edge, and 1e-10 neighbor.
+        let z_small_v = [
+            0.550_395_509_159_107_3,
+            8.828_238_378_785_258e-12,
+            0.449_604_490_832_064_5,
+        ];
+        let fl_small_v = seos_h2o.vls_tp_flash(t_c, p_c, &z_small_v).unwrap();
+        assert_eq!(fl_small_v.phases.len(), 3);
+        let pv_s = fl_small_v
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Vapor)
+            .unwrap();
+        let pl_s = fl_small_v
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Liquid)
+            .unwrap();
+        let ps_s = fl_small_v
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Solid)
+            .unwrap();
+        assert_close("5e-13 beta_v", pv_s.fraction, 5.0e-13, 1e-4, 0.0);
+        assert_close(
+            "5e-13 beta_l",
+            pl_s.fraction,
+            0.449_999_999_999_775,
+            1e-10,
+            1e-12,
+        );
+        assert_close(
+            "5e-13 beta_s",
+            ps_s.fraction,
+            0.549_999_999_999_725,
+            1e-10,
+            1e-12,
+        );
+        assert!(fl_small_v.fugacity_residual < 1e-11 && fl_small_v.mass_balance_residual < 1e-14);
+
+        let z_edge_ls = [0.45 * x_inv[0] + 0.55, 0.45 * x_inv[1], 0.45 * x_inv[2]];
+        let fl_edge = seos_h2o.vls_tp_flash(t_c, p_c, &z_edge_ls).unwrap();
+        assert_eq!(fl_edge.phases.len(), 2);
+        assert_eq!(fl_edge.phases[0].phase, VlsPhase::Liquid);
+        assert_eq!(fl_edge.phases[1].phase, VlsPhase::Solid);
+        assert_close(
+            "edge L+S beta_l",
+            fl_edge.phases[0].fraction,
+            0.45,
+            1e-9,
+            1e-10,
+        );
+        assert!(fl_edge.fugacity_residual < 1e-11 && fl_edge.mass_balance_residual < 1e-14);
+
+        let z_1e10_v = [
+            1.0e-10 * y_inv[0] + (0.45 - 0.5e-10) * x_inv[0] + (0.55 - 0.5e-10),
+            1.0e-10 * y_inv[1] + (0.45 - 0.5e-10) * x_inv[1],
+            1.0e-10 * y_inv[2] + (0.45 - 0.5e-10) * x_inv[2],
+        ];
+        let fl_1e10 = seos_h2o.vls_tp_flash(t_c, p_c, &z_1e10_v).unwrap();
+        assert_eq!(fl_1e10.phases.len(), 3);
+        let pv_1e10 = fl_1e10
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Vapor)
+            .unwrap();
+        assert_close("1e-10 beta_v", pv_1e10.fraction, 1.0e-10, 1e-6, 0.0);
+        assert!(fl_1e10.fugacity_residual < 1e-11 && fl_1e10.mass_balance_residual < 1e-14);
     }
 
     // Trace nonfreezing component closure for PR CO2/N2 at 195 K and 500 kPa.
@@ -1580,7 +1782,7 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
             1e-12,
         );
 
-        for q_n2 in [1.0e-6_f64, 1.0e-8_f64, 1.0e-15_f64] {
+        for q_n2 in [1.0e-6_f64, 1.0e-8_f64, 1.0e-15_f64, 1.0e-17_f64] {
             let z_tr = [1.0 - q_n2, q_n2];
             let expected_beta_v = q_n2 / (1.0 - y_co2_ref);
             let res = seos.vls_tp_flash(t_tr, p_tr, &z_tr).unwrap();
@@ -1671,7 +1873,33 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
         Err(Error::Unsupported(_))
     ));
 
-    // 3. Multi-solid registration evaluates every accepted solid while preserving per-solid APIs
+    // 3. Multi-solid registration evaluates every accepted solid in chemical-potential units
+    // while preserving per-solid APIs.
+    // Even a trace supersaturated second solid (PR CO2/N2/H2O, both solids registered,
+    // 160 K, 500 kPa, z=[0.94999999999, 0.05, 1e-11], ln(f_ice/P)-ln(f_water,v/P)=-0.795)
+    // must be rejected as Unsupported in EITHER registration order (never waived by an
+    // absolute fraction cutoff).
+    for order in [["CO2", "H2O"], ["H2O", "CO2"]] {
+        let mut dual =
+            SolidEos::new(Cubic::new(CubicKind::PengRobinson, &["CO2", "N2", "H2O"]).unwrap());
+        dual.solid_init(order[0]).unwrap();
+        dual.solid_init(order[1]).unwrap();
+        assert!(
+            matches!(
+                dual.vls_tp_flash(160.0, 5.0e5, &[0.949_999_999_99, 0.05, 1.0e-11]),
+                Err(Error::Unsupported(_))
+            ),
+            "trace supersaturated H2O ice must return Unsupported in order {order:?}"
+        );
+        // Undersaturated trace H2O at 195 K, 500 kPa must still allow valid single-solid CO2.
+        let ok_single = dual
+            .vls_tp_flash(195.0, 5.0e5, &[0.95, 0.05 - 1.0e-15, 1.0e-15])
+            .unwrap();
+        assert_eq!(ok_single.phases.len(), 2);
+        assert_eq!(ok_single.phases[0].phase, VlsPhase::Vapor);
+        assert_eq!(ok_single.phases[1].phase, VlsPhase::Solid);
+    }
+
     let mut multi_solid =
         SolidEos::new(Cubic::new(CubicKind::SoaveRedlichKwong, &["CO2", "H2O"]).unwrap());
     assert_eq!(multi_solid.solid_init("CO2").unwrap(), 0);

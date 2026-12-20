@@ -72,11 +72,13 @@ pub mod caloric;
 pub mod chain_rule;
 pub mod complex_model;
 pub mod component;
+pub mod consistency;
 pub mod cpa;
 pub mod cpa_data;
 pub mod critical;
 pub mod cubic;
 pub mod envelope;
+pub mod eosdata;
 mod error;
 pub mod excess_gibbs;
 pub mod excess_gibbs_data;
@@ -90,6 +92,7 @@ pub mod hydrate_curves;
 mod hydrogen;
 pub mod hyperdual;
 pub mod ideal;
+pub mod ideal_eos;
 pub mod isolines;
 pub mod joule_thompson;
 pub mod lee_kesler;
@@ -123,8 +126,12 @@ pub mod solid_data;
 pub mod solid_saturation;
 pub mod solid_water;
 pub mod solideos;
+pub mod speed_of_sound;
 pub mod spinodal;
 pub mod spinodal_properties;
+pub mod state_functions;
+pub mod thermo_model;
+pub mod thermo_utils;
 pub mod translation;
 pub mod tuning;
 pub mod unifac;
@@ -146,6 +153,7 @@ pub use caloric::{
 };
 pub use complex_model::{init_umr, init_umr_with_refs, init_vtpr, init_vtpr_with_refs};
 pub use component::{Component, component, components};
+pub use consistency::ConsistencyReport;
 pub use cpa::{
     Cpa, CpaComponent, CpaCubicKind, CpaDerivatives, CpaFugacityDerivatives, CpaHelmholtz,
     CpaOptions, CpaPressureJet, CpaSaturation, CpaState, CpaTpState, PreparedCpa,
@@ -154,6 +162,11 @@ pub use cpa_data::{AssocScheme, CpaBinaryRecord, CpaPureRecord};
 pub use cubic::{
     Cubic, CubicHelmholtz, CubicKind, CubicOptions, Phase, PreparedState, Pressure, PseudoCritical,
     Residual, Saturation, TvProperties,
+};
+pub use eosdata::{
+    EOS_DESCRIPTORS, EosDescriptor, EosFamily, EosId, LiquidType, PhaseDiscriminationMethod,
+    PhaseFlag, PropertyContribution, eos_descriptor_from_sub_id, is_pr_eos, is_saft_eos,
+    is_srk_eos, lookup_eos_descriptor,
 };
 pub use error::{Error, Result};
 pub use excess_gibbs::{ExcessGibbsMixture, MixingRule};
@@ -166,7 +179,7 @@ pub use flash::{
     FlashOptions, FlashPhase, FlashResult, RachfordRiceIteration, Stability, StabilityTrial,
 };
 pub use hardsphere_wca::{CavityDistribution, CavityEtaDerivatives};
-pub use helmholtz::{DensityHelmholtz, PureHelmholtz, PurePressure};
+pub use helmholtz::{DensityHelmholtz, HelmholtzDerivatives, PureHelmholtz, PurePressure};
 pub use hydrate::{
     HydrateFugacityTvn, HydrateModel, KiharaCellParam, KiharaParams, KiharaRecord,
     WaterFugacityResult,
@@ -176,6 +189,7 @@ pub use hydrate_curves::{
     ThreePhaseHydratePoint, ThreePhaseHydrateSpec, TwoPhaseHydratePoint, TwoPhaseHydrateSpec,
 };
 pub use ideal::{EntropyReference, IdealGas, IdealProperties};
+pub use ideal_eos::{IdealEos, IdealTpState, LOG_CUTOFF};
 pub use lee_kesler::{
     BwrCoeffs, BwrCoeffsDiff1, BwrCoeffsDiff2, LeeKesler, LeeKeslerDerivatives,
     LeeKeslerFugacityDerivatives, LeeKeslerState, PreparedLeeKesler,
@@ -242,6 +256,18 @@ pub use solid_water::{PreparedSolidWater, SolidWater, SolidWaterGibbs, SolidWate
 pub use solideos::{
     FluidSolidModel, SolidEos, SolidFugacity, SolidProperty, TpFugacity, TpProperty, TvnThermo,
     solid_water_with_fluid_reference,
+};
+pub use state_functions::{
+    PhaseSplitDerivatives, StateFuncMatrix, StateSpec, SvDerivatives, UvDerivatives,
+};
+pub use thermo_model::{
+    CriticalParam, CubicInitOptions, DEFAULT_P_MAX, DEFAULT_P_MIN, DEFAULT_T_MAX, DEFAULT_T_MIN,
+    ThermoEos, ThermoInitOptions, ThermoModel, TpFugacityResult, TpScalar, TvChemicalPotential,
+    TvFugacity, TvPressure, TvProperty, TwoPhaseState, parse_component_list,
+};
+pub use thermo_utils::{
+    PhaseDecomposition, WilsonK, get_n_solids, is_single_comp, is_two_comp, max_comp,
+    phase_is_fake, phase_to_phase_vec,
 };
 pub use translation::{TranslationKind, TranslationValue, VolumeTranslation};
 pub use tuning::{HvPairParams, VolumeShiftParams, WsPairParams};

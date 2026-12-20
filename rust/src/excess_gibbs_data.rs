@@ -282,6 +282,7 @@ pub static EXCESS_GIBBS_RECORDS: [ExcessGibbsRecord; 19] = [
 
 /// Lookup binary excess Gibbs parameters for a component pair.
 /// Returns the record and a boolean indicating whether (uid1, uid2) is swapped relative to the record.
+/// Explicit slash-delimited references are considered in caller order, with a default fallback.
 pub fn lookup_excess_gibbs(
     eos: &str,
     mrule: &str,
@@ -289,43 +290,18 @@ pub fn lookup_excess_gibbs(
     uid2: &str,
     preferred_ref: Option<&str>,
 ) -> Option<(&'static ExcessGibbsRecord, bool)> {
-    let u1 = uid1.to_ascii_uppercase();
-    let u2 = uid2.to_ascii_uppercase();
-    let eos_up = eos.to_ascii_uppercase();
-    let mrule_up = mrule.to_ascii_uppercase();
-
-    let target_ref = preferred_ref
-        .unwrap_or("DEFAULT")
-        .trim()
-        .to_ascii_uppercase();
-    let mut best_explicit: Option<(&'static ExcessGibbsRecord, bool)> = None;
-    let mut default_entry: Option<(&'static ExcessGibbsRecord, bool)> = None;
-
-    for r in &EXCESS_GIBBS_RECORDS {
-        if !r.eos_id.eq_ignore_ascii_case(&eos_up) || !r.mrule_id.eq_ignore_ascii_case(&mrule_up) {
-            continue;
-        }
-        let (matched, swapped) =
-            if r.uid1.eq_ignore_ascii_case(&u1) && r.uid2.eq_ignore_ascii_case(&u2) {
-                (true, false)
-            } else if r.uid1.eq_ignore_ascii_case(&u2) && r.uid2.eq_ignore_ascii_case(&u1) {
-                (true, true)
-            } else {
-                (false, false)
-            };
-        if !matched {
-            continue;
-        }
-
-        let ref_up = r.reference.to_ascii_uppercase();
-        if !target_ref.is_empty() && target_ref != "DEFAULT" && ref_up.contains(&target_ref) {
-            best_explicit = Some((r, swapped));
-            break;
-        }
-        if ref_up.contains("DEFAULT") {
-            default_entry = Some((r, swapped));
-        }
-    }
-
-    best_explicit.or(default_entry)
+    let ordered = |record: &ExcessGibbsRecord, first: &str, second: &str| {
+        record.uid1.eq_ignore_ascii_case(first) && record.uid2.eq_ignore_ascii_case(second)
+    };
+    let record = crate::component::select_record(
+        &EXCESS_GIBBS_RECORDS,
+        preferred_ref.unwrap_or("DEFAULT"),
+        |record| {
+            (record.eos_id.eq_ignore_ascii_case(eos)
+                && record.mrule_id.eq_ignore_ascii_case(mrule)
+                && (ordered(record, uid1, uid2) || ordered(record, uid2, uid1)))
+            .then_some(record.reference)
+        },
+    )?;
+    Some((record, !ordered(record, uid1, uid2)))
 }

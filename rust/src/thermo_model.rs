@@ -12,6 +12,7 @@
 //! Copyright thermotools and Contributors. Apache-2.0.
 
 use crate::component::component;
+use crate::cubic::{CUBIC_PARAMETER_REFERENCE_LEN, truncate_parameter_reference};
 use std::borrow::Cow;
 
 use crate::eosdata::{
@@ -890,8 +891,12 @@ impl ThermoModel {
         };
 
         let mixing_rule = parse_mixing_rule(options.mixing)?;
-        let is_quantum = contains_reference_token(options.parameter_reference, "QuantumCubic");
-        let is_tcpr = contains_reference_token(options.parameter_reference, "tcPR");
+        let parameter_reference = truncate_parameter_reference(
+            options.parameter_reference,
+            CUBIC_PARAMETER_REFERENCE_LEN,
+        );
+        let is_quantum = contains_reference_token(parameter_reference, "QuantumCubic");
+        let is_tcpr = contains_reference_token(parameter_reference, "tcPR");
 
         let cubic =
             if is_quantum && kind == CubicKind::PengRobinson && mixing_rule == MixingRule::VdW {
@@ -912,7 +917,7 @@ impl ThermoModel {
                     &names,
                     CubicOptions {
                         alpha: Some(alpha_corr),
-                        parameter_reference: options.parameter_reference,
+                        parameter_reference,
                         volume_translation: vol_shift,
                         mixing_rule,
                         wong_sandler: None,
@@ -1302,10 +1307,11 @@ impl ThermoModel {
             }
             let same_unit_basis =
                 (self.gas_constant() == 1.0) == (replacement.gas_constant() == 1.0);
+            // Critical metadata can be redefined without changing the active EOS.
+            let active_components = extract_components(&self.eos)?;
             let same_identities = same_unit_basis
-                && self.components.len() == replacement.components.len()
-                && self
-                    .components
+                && active_components.len() == replacement.components.len()
+                && active_components
                     .iter()
                     .zip(&replacement.components)
                     .all(|(old, new)| {

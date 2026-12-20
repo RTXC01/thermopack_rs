@@ -2650,6 +2650,34 @@ fn init_thermo_limits_each_cubic_reference_to_its_fortran_field() {
 }
 
 #[test]
+fn init_cubic_selects_special_modes_within_the_fortran_reference_field() {
+    let volume = |parameter_reference: &str| {
+        ThermoModel::init_cubic(
+            "H2O,O2",
+            "PR",
+            CubicInitOptions {
+                parameter_reference,
+                ..CubicInitOptions::default()
+            },
+        )
+        .unwrap()
+        .volume_tp_value(430.0, 1.0e6, &[0.6, 0.4], Phase::Vapor)
+        .unwrap()
+    };
+    let default = volume("DEFAULT");
+    assert!((default - 3.473_870_370_579_574_4e-3).abs() < 1.0e-12);
+    for token in ["tcPR", "QuantumCubic"] {
+        let active = volume(token);
+        assert!((active - default).abs() > 1.0e-8);
+        let at_limit = format!("{}/{}", "x".repeat(99 - token.len()), token);
+        assert_eq!(at_limit.len(), 100);
+        assert!((volume(&at_limit) - active).abs() < 1.0e-15, "{token}");
+        let past_limit = format!("{}/{}", "x".repeat(100), token);
+        assert!((volume(&past_limit) - default).abs() < 1.0e-15, "{token}");
+    }
+}
+
+#[test]
 fn init_cubic_and_init_thermo_rk_default_alpha_match_direct_rk() {
     let t = 330.0;
     let p = 2.0e6;
@@ -2824,6 +2852,47 @@ fn replace_eos_rebuilds_metadata_and_validates_apparent_atomically() {
         .unwrap();
     assert_eq!(app_model.components()[0].ident, "CO2");
     assert!((app_model.mole_weight(&[1.0, 0.0, 0.0]).unwrap() - 44.01).abs() < 1.0e-2);
+}
+
+#[test]
+fn replace_eos_checks_mapped_pseudo_species_against_active_eos() {
+    let pseudo = |tc, pc, acf| {
+        Cubic::new_pseudo(
+            CubicKind::PengRobinson,
+            &["PSEUDO"],
+            &[tc],
+            &[pc],
+            &[acf],
+            Some(&[50.0]),
+        )
+        .unwrap()
+    };
+    let original = pseudo(400.0, 4.0e6, 0.2);
+    let mut model = ThermoModel::from_eos(original.clone()).unwrap();
+    let mut map = ApparentComposition::with_ncsym(1, 1, 0).unwrap();
+    map.set_v_stoich(0, 0, 2.0).unwrap();
+    model.set_apparent(map).unwrap();
+    let volume = |model: &ThermoModel| {
+        model
+            .volume_tp_value(450.0, 1.0e6, &[1.0], Phase::Vapor)
+            .unwrap()
+    };
+    let initial_volume = volume(&model);
+    model
+        .redefine_critical_parameters(0, 500.0, 5.0e6, 2.0e-4, 0.3)
+        .unwrap();
+    assert_eq!(volume(&model), initial_volume);
+
+    assert!(matches!(
+        model.replace_eos(pseudo(500.0, 5.0e6, 0.3)),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(model.critical_param(0).unwrap().tc, 500.0);
+    assert_eq!(volume(&model), initial_volume);
+
+    model.replace_eos(original).unwrap();
+    assert_eq!(model.critical_param(0).unwrap().tc, 400.0);
+    assert_eq!(volume(&model), initial_volume);
 }
 
 #[test]

@@ -84,6 +84,17 @@ impl Default for CubicOptions<'_> {
     }
 }
 
+// eoslibinit::init_cubic stores the public constructor reference in len=100.
+pub(crate) const CUBIC_PARAMETER_REFERENCE_LEN: usize = 100;
+
+pub(crate) fn truncate_parameter_reference(reference: &str, max_bytes: usize) -> &str {
+    let mut end = reference.len().min(max_bytes);
+    while !reference.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reference[..end]
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Pressure {
     /// Pressure (Pa).
@@ -813,12 +824,10 @@ impl Cubic {
         names: &[&str],
         options: CubicOptions<'_>,
     ) -> Result<Self> {
-        // eoslibinit stores the public constructor reference in len=100.
-        let mut end = options.parameter_reference.len().min(100);
-        while !options.parameter_reference.is_char_boundary(end) {
-            end -= 1;
-        }
-        let parameter_reference = &options.parameter_reference[..end];
+        let parameter_reference = truncate_parameter_reference(
+            options.parameter_reference,
+            CUBIC_PARAMETER_REFERENCE_LEN,
+        );
         let reference = parameter_reference.to_ascii_uppercase();
         let quantum = reference.contains("QUANTUMCUBIC");
         let tcpr = reference.contains("TCPR");
@@ -912,17 +921,10 @@ impl Cubic {
         kij_reference: &str,
         volume_translation: bool,
     ) -> Result<Self> {
-        fn truncate(s: &str) -> &str {
-            // ref_len in thermopack_constants.f90, used by init_thermopack.
-            const REF_LEN: usize = 40;
-            let mut end = s.len().min(REF_LEN);
-            while !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            &s[..end]
-        }
-        let alpha_ref = truncate(alpha_reference);
-        let kij_ref = truncate(kij_reference);
+        // ref_len in thermopack_constants.f90, used by init_thermopack.
+        const REF_LEN: usize = 40;
+        let alpha_ref = truncate_parameter_reference(alpha_reference, REF_LEN);
+        let kij_ref = truncate_parameter_reference(kij_reference, REF_LEN);
         let mut model = Self::new_with_references(kind, names, alpha, alpha_ref, kij_ref, false)?;
         if volume_translation {
             model.enable_volume_translation("DEFAULT")?;

@@ -1237,80 +1237,222 @@ fn vls_tp_flash_and_envelope_close_equilibrium_and_balances() {
         "208 K residual vapor must not split on reflash"
     );
 
-    // Genuine 3-phase V+L+S flash: PR CO2/C1/N2 at 213 K, 3 MPa, z = [0.92, 0.056, 0.024]
-    let flash_vls = seos3.vls_tp_flash(213.0, 3.0e6, &z3_vls).unwrap();
-    assert_eq!(
-        flash_vls.phases.len(),
-        3,
-        "expected genuine 3-phase V+L+S assemblage, got {:?}",
-        flash_vls.phases
-    );
-    let p_v = flash_vls
-        .phases
-        .iter()
-        .find(|p| p.phase == VlsPhase::Vapor)
-        .expect("vapor phase required");
-    let p_l = flash_vls
-        .phases
-        .iter()
-        .find(|p| p.phase == VlsPhase::Liquid)
-        .expect("liquid phase required");
-    let p_s = flash_vls
-        .phases
-        .iter()
-        .find(|p| p.phase == VlsPhase::Solid)
-        .expect("solid phase required");
-    assert!(p_v.fraction > 0.0 && p_l.fraction > 0.0 && p_s.fraction > 0.0);
-    assert_close(
-        "VLS phase fraction sum",
-        p_v.fraction + p_l.fraction + p_s.fraction,
-        1.0,
-        1e-12,
-        1e-12,
-    );
-    assert!(flash_vls.fugacity_residual < 1e-10);
-    assert!(flash_vls.mass_balance_residual < 1e-12);
-    // Verify fugacity equality across all 3 phases and fluid stability of residual fluid.
-    let fv_3 = seos3
-        .fluid()
-        .tp_fugacity(213.0, 3.0e6, &p_v.composition, Phase::Vapor, false)
-        .unwrap();
-    let fl_3 = seos3
-        .fluid()
-        .tp_fugacity(213.0, 3.0e6, &p_l.composition, Phase::Liquid, false)
-        .unwrap();
-    let fs_3 = seos3.solid_gibbs_fugacity(213.0, 3.0e6, 0).unwrap();
-    for i in 0..3 {
+    // Genuine 3-phase V+L+S flash: PR CO2/C1/N2 across 212.9..213.3 K, 3 MPa, z = [0.92, 0.056, 0.024]
+    for t_vls in [212.9, 213.0, 213.1, 213.2, 213.3] {
+        let flash_vls = seos3.vls_tp_flash(t_vls, 3.0e6, &z3_vls).unwrap();
+        assert_eq!(
+            flash_vls.phases.len(),
+            3,
+            "expected genuine 3-phase V+L+S assemblage at T={t_vls}, got {:?}",
+            flash_vls.phases
+        );
+        let p_v = flash_vls
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Vapor)
+            .expect("vapor phase required");
+        let p_l = flash_vls
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Liquid)
+            .expect("liquid phase required");
+        let p_s = flash_vls
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Solid)
+            .expect("solid phase required");
+        assert!(p_v.fraction > 0.0 && p_l.fraction > 0.0 && p_s.fraction > 0.0);
         assert_close(
-            &format!("3ph VLS V=L fugacity[{i}]"),
-            fv_3.ln_phi[i] + p_v.composition[i].ln(),
-            fl_3.ln_phi[i] + p_l.composition[i].ln(),
+            "VLS phase fraction sum",
+            p_v.fraction + p_l.fraction + p_s.fraction,
+            1.0,
+            1e-12,
+            1e-12,
+        );
+        assert!(flash_vls.fugacity_residual < 1e-10);
+        assert!(flash_vls.mass_balance_residual < 1e-12);
+        // Verify fugacity equality across all 3 phases and fluid stability of residual fluid.
+        let fv_3 = seos3
+            .fluid()
+            .tp_fugacity(t_vls, 3.0e6, &p_v.composition, Phase::Vapor, false)
+            .unwrap();
+        let fl_3 = seos3
+            .fluid()
+            .tp_fugacity(t_vls, 3.0e6, &p_l.composition, Phase::Liquid, false)
+            .unwrap();
+        let fs_3 = seos3.solid_gibbs_fugacity(t_vls, 3.0e6, 0).unwrap();
+        for i in 0..3 {
+            assert_close(
+                &format!("3ph VLS T={t_vls} V=L fugacity[{i}]"),
+                fv_3.ln_phi[i] + p_v.composition[i].ln(),
+                fl_3.ln_phi[i] + p_l.composition[i].ln(),
+                1e-9,
+                1e-9,
+            );
+        }
+        assert_close(
+            &format!("3ph VLS T={t_vls} L=S fugacity"),
+            fl_3.ln_phi[0] + p_l.composition[0].ln(),
+            fs_3.ln_fugacity,
             1e-9,
             1e-9,
         );
+        let fluid_tot = p_v.fraction + p_l.fraction;
+        let z_fluid: Vec<f64> = (0..3)
+            .map(|i| {
+                (p_v.fraction * p_v.composition[i] + p_l.fraction * p_l.composition[i]) / fluid_tot
+            })
+            .collect();
+        let reflash = seos3.fluid().tp_flash(t_vls, 3.0e6, &z_fluid).unwrap();
+        assert_eq!(reflash.phase, FlashPhase::TwoPhase);
+        assert_close(
+            &format!("3ph VLS T={t_vls} residual fluid vapor fraction"),
+            reflash.vapor_fraction,
+            p_v.fraction / fluid_tot,
+            1e-6,
+            1e-7,
+        );
     }
-    assert_close(
-        "3ph VLS L=S fugacity",
-        fl_3.ln_phi[0] + p_l.composition[0].ln(),
-        fs_3.ln_fugacity,
-        1e-9,
-        1e-9,
-    );
-    let fluid_tot = p_v.fraction + p_l.fraction;
-    let z_fluid: Vec<f64> = (0..3)
-        .map(|i| {
-            (p_v.fraction * p_v.composition[i] + p_l.fraction * p_l.composition[i]) / fluid_tot
-        })
-        .collect();
-    let reflash = seos3.fluid().tp_flash(213.0, 3.0e6, &z_fluid).unwrap();
-    assert_eq!(reflash.phase, FlashPhase::TwoPhase);
-    assert_close(
-        "3ph VLS residual fluid vapor fraction",
-        reflash.vapor_fraction,
-        p_v.fraction / fluid_tot,
-        1e-6,
-        1e-7,
-    );
+
+    // Common-tangent certification repro: PR CO2/C1/H2O, CO2 solid, 208 K, 3 MPa, z=[0.75,0.125,0.125].
+    // Must reject the unstable L2(CO2/C1)+L1(H2O)+S split (which had TPD = -0.1972493 at
+    // w_probe = [0.125, 0.874999, 0.000001]) and converge to the certified stable V(C1/CO2)+L(H2O)+S
+    // assemblage with TPD >= 0 against w_probe on both fluid roots.
+    {
+        let seos_h2o = SolidEos::with_solid(
+            Cubic::new(CubicKind::PengRobinson, &["CO2", "C1", "H2O"]).unwrap(),
+            "CO2",
+        )
+        .unwrap();
+        let z_h2o = [0.75, 0.125, 0.125];
+        let w_probe = [0.125, 0.874_999, 1.0e-6];
+        let res = seos_h2o.vls_tp_flash(208.0, 3.0e6, &z_h2o).unwrap();
+        assert_eq!(res.phases.len(), 3);
+        assert!(res.fugacity_residual < 1e-12);
+        assert!(res.mass_balance_residual < 1e-14);
+        let p_v = res
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Vapor)
+            .expect("C1-rich vapor phase expected");
+        let p_l = res
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Liquid)
+            .expect("H2O-rich liquid phase expected");
+        let p_s = res
+            .phases
+            .iter()
+            .find(|p| p.phase == VlsPhase::Solid)
+            .expect("CO2 solid phase expected");
+        assert!(
+            p_v.composition[1] > 0.8,
+            "vapor must be C1-rich: {:?}",
+            p_v.composition
+        );
+        assert!(
+            p_l.composition[2] > 0.99,
+            "liquid must be H2O-rich: {:?}",
+            p_l.composition
+        );
+        assert!(p_s.fraction > 0.7);
+        let fv_ref = seos_h2o
+            .fluid()
+            .tp_fugacity(208.0, 3.0e6, &p_v.composition, Phase::Vapor, false)
+            .unwrap();
+        let d_ref: Vec<f64> = (0..3)
+            .map(|i| p_v.composition[i].ln() + fv_ref.ln_phi[i])
+            .collect();
+        for trial_ph in [Phase::Vapor, Phase::Liquid] {
+            let ft = seos_h2o
+                .fluid()
+                .tp_fugacity(208.0, 3.0e6, &w_probe, trial_ph, false)
+                .unwrap();
+            let tpd: f64 = (0..3)
+                .map(|i| w_probe[i] * (w_probe[i].ln() + ft.ln_phi[i] - d_ref[i]))
+                .sum();
+            assert!(
+                tpd >= -1e-6,
+                "returned PR CO2/C1/H2O VLS has negative TPD={tpd} at w_probe ({trial_ph:?}): {:?}",
+                res.phases
+            );
+        }
+    }
+
+    // Trace nonfreezing component closure: PR CO2/N2, CO2 solid, 195 K, 500 kPa, z_N2 = 1e-6 & 1e-8.
+    {
+        let t_tr = 195.0;
+        let p_tr = 5.0e5;
+        let fs_tr = seos
+            .solid_gibbs_fugacity(t_tr, p_tr, 0)
+            .unwrap()
+            .ln_fugacity;
+        // Independent scalar bisection in vapor-composition space for y_CO2.
+        let (mut lo, mut hi) = (0.05_f64, 0.99_f64);
+        for _ in 0..80 {
+            let m = 0.5 * (lo + hi);
+            let phi = seos
+                .fluid()
+                .tp_fugacity(t_tr, p_tr, &[m, 1.0 - m], Phase::Vapor, false)
+                .unwrap()
+                .ln_phi[0];
+            if m.ln() + phi > fs_tr {
+                hi = m;
+            } else {
+                lo = m;
+            }
+        }
+        let y_co2_ref = 0.5 * (lo + hi);
+        assert_close(
+            "independent y_CO2 ref",
+            y_co2_ref,
+            0.223_542_294_949_076_3,
+            1e-12,
+            1e-12,
+        );
+
+        for q_n2 in [1.0e-6_f64, 1.0e-8_f64] {
+            let z_tr = [1.0 - q_n2, q_n2];
+            let expected_beta_v = q_n2 / (1.0 - y_co2_ref);
+            let res = seos.vls_tp_flash(t_tr, p_tr, &z_tr).unwrap();
+            assert_eq!(res.phases.len(), 2);
+            assert_eq!(res.phases[0].phase, VlsPhase::Vapor);
+            assert_eq!(res.phases[1].phase, VlsPhase::Solid);
+            assert_close(
+                &format!("trace z_N2={q_n2:e} y_CO2"),
+                res.phases[0].composition[0],
+                y_co2_ref,
+                1e-10,
+                1e-11,
+            );
+            assert_close(
+                &format!("trace z_N2={q_n2:e} beta_v"),
+                res.phases[0].fraction,
+                expected_beta_v,
+                1e-10,
+                1e-18,
+            );
+            assert!(
+                res.fugacity_residual < 1e-11,
+                "trace z_N2={q_n2:e} fugacity residual {} >= 1e-11",
+                res.fugacity_residual
+            );
+            assert!(
+                res.mass_balance_residual < 1e-14,
+                "trace z_N2={q_n2:e} mass balance residual {} >= 1e-14",
+                res.mass_balance_residual
+            );
+            let st = seos
+                .fluid()
+                .stability(t_tr, p_tr, &res.phases[0].composition)
+                .unwrap();
+            assert!(
+                st.stable && st.liquid_trial.tpd > 0.3,
+                "trace z_N2={q_n2:e} vapor must be stable (liquid TPD={})",
+                st.liquid_trial.tpd
+            );
+        }
+    }
 
     // 2. CPA homogeneous phase resolution (no cubic fallback) and explicit Unsupported on mixtures
     let cpa_h2o = SolidEos::new(Cpa::new(&["H2O"]).unwrap());

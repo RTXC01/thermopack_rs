@@ -545,6 +545,25 @@ impl Cpa {
         &self.cubic
     }
 
+    /// Underlying cubic family (`SRK` or `PR`).
+    #[inline]
+    pub fn cubic_kind(&self) -> CpaCubicKind {
+        match self.cubic.kind() {
+            CubicKind::PengRobinson => CpaCubicKind::Pr,
+            _ => CpaCubicKind::Srk,
+        }
+    }
+
+    /// Ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas(&self, index: usize) -> Result<&crate::ideal::IdealGas> {
+        self.cubic.ideal_gas(index)
+    }
+
+    /// Mutable ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas_mut(&mut self, index: usize) -> Result<&mut crate::ideal::IdealGas> {
+        self.cubic.ideal_gas_mut(index)
+    }
+
     /// Active cubic mixing rule.
     #[inline]
     pub fn mixing_rule(&self) -> MixingRule {

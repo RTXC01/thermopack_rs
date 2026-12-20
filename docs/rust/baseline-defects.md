@@ -783,3 +783,61 @@ in `tools/rust_port/validate_hydrates_solids_vls.py` (with negative-case parser
 self-tests under `python` and `python -O`), and defects 1–11 are independently
 qualified in `tests/hydrates_solids_vls.rs`. See
 [hydrates-solids-vls.md](hydrates-solids-vls.md).
+
+## Unified model engine, `eostv`, `single_component`, `state_functions`, `speed_of_sound`, and `eoslibinit` upstream defects
+
+Audit and live exact-source qualification of the unified thermodynamic model
+engine (`tools/rust_port/validate_thermo_model_engine.py`, `tests/thermo_model_engine.rs`)
+identified the following upstream Fortran defects:
+
+1. `src/speed_of_sound.f90:177` (`solidSpeedOfSound`): writes
+   `dVdt = betaF*dvsdt + (1.0-betaF)*dvsdt`, substituting solid `dvsdt` for the
+   fluid thermal expansion `dvdt`. Native `SolidEos::solid_speed_of_sound` uses
+   the physical fluid `dvdt`, while `SolidEos::baseline_solid_speed_of_sound`
+   preserves the source expression.
+2. `src/eostv.f90:84` (`pressure`): adds `+ P/T` to `dPdT` only inside
+   `if (ideal)`, so `contribution = PROP_RESIDUAL` returns `-R*T*F_TV` instead
+   of `P_res/T - R*T*F_TV` (omitting `P_res/T`, confirmed against centered
+   finite differences). Native `ThermoModel::pressure_tv` computes physical
+   `dPdT`, while `ThermoModel::baseline_pressure_tv` preserves the source value.
+3. `src/eostv.f90:1154` (`entropy_tvp`): assigns `sumne = sum(ne)` only inside
+   `if (res)` (line 1128), leaving `sumne` uninitialized before computing `P` and
+   `zFac` when `contribution = PROP_IDEAL`. Native `ThermoModel::entropy_tvp`
+   always initializes `sumne = sum(ne)`.
+4. `src/single_component.f90:102-103,161-162` (`enthalpy_single` and
+   `entropy_single` for `MBWR19`/`MBWR32`): writes `dhdp_id = dhdp + dhdp_id`,
+   `dhdz_id = dhdz + dhdz_id`, `dsdp_id = dsdp + dsdp_id`, and
+   `dsdz_id = dsdz + dsdz_id` into the local `_id` temporaries instead of the
+   output arguments `dhdp`/`dhdz`/`dsdp`/`dsdz`. As a result, `eos::enthalpy`
+   returns `dhdz == H_res` instead of total `H`, and `eos::entropy` drops the
+   ideal-gas terms from `dsdp` and `dsdz` (compounding the `MBWR_Sres`
+   pressure-response sign bug above and corrupting `singlePhaseSpeedOfSound`
+   relative to `speed_of_sound_TV`). Native `ThermoModel::enthalpy`,
+   `ThermoModel::entropy`, and `ThermoModel::single_phase_speed_of_sound`
+   preserve exact Euler/Maxwell identities and match `speed_of_sound_tv`.
+5. `src/eoslibinit.f90:1211` (`init_multiparameter`): checks
+   `if (str_eq(meos, "MEOS") .and. .not. str_eq(ref_state, "DEFAULT"))`, which
+   is unreachable because `allocate_eos` only accepts `"NIST_MEOS"`, `"LJ_MEOS"`,
+   `"LJTS_MEOS"`, `"MBWR19"`, `"MBWR32"`, and `"NIST_MEOS_MIX"`. Non-default
+   reference states are silently ignored in Fortran; native
+   `ThermoModel::init_multiparameter` returns explicit `Error::Unsupported`
+   until roadmap PR 8.
+6. `src/eoslibinit.f90:745-750` (`init_thermo`): calls `allocate_eos(ncomp, eos)`
+   before stripping `"-PENELOUX"`, so `"SRK-PENELOUX"` and `"PR-PENELOUX"` abort
+   with `unknown eos`. Native `ThermoModel::init_thermo` handles both labels.
+7. `src/eostv.f90:660-664` (`virial_coefficients`): evaluates `C = V^4 * (F_VV + 2*F_V/V)`
+   at `V = 1e7`, where `cbCalcFres` loses all digits to catastrophic floating-point
+   cancellation (`|C| ~ 1e-2 m^6/mol^2` vs physical `~1e-9 m^6/mol^2`). Native
+   `Cubic::residual_helmholtz_tv` avoids the cancellation, and
+   `ThermoModel::binary_third_virial_coeff_matrix` also fixes the extra `(1 - x)`
+   factor in `eostv.f90:750`.
+8. `src/state_functions.f90:726-728` (`getUVDerivativesTwoPhase`): aborts with
+   `stoperror` whenever `dvdp_u` or `dvdt_u` is requested. Native
+   `ThermoModel::uv_derivatives_two_phase` computes all four derivatives
+   analytically.
+
+Defects 1, 2, 4, 5, and 7 are verified live and fail-closed against
+`.reference/thermopack.dll` in `tools/rust_port/validate_thermo_model_engine.py`
+(with negative parser self-tests under `python` and `python -O`), and defects
+1–8 are verified in `tests/thermo_model_engine.rs`. See
+[thermo-model-engine.md](thermo-model-engine.md).

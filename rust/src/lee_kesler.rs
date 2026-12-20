@@ -831,6 +831,20 @@ impl LeeKesler {
         &self.reference
     }
 
+    /// Ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas(&self, index: usize) -> Result<&IdealGas> {
+        self.ideals
+            .get(index)
+            .ok_or(Error::InvalidInput("component index out of bounds"))
+    }
+
+    /// Mutable ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas_mut(&mut self, index: usize) -> Result<&mut IdealGas> {
+        self.ideals
+            .get_mut(index)
+            .ok_or(Error::InvalidInput("component index out of bounds"))
+    }
+
     pub fn kij(&self, i: usize, j: usize) -> Result<f64> {
         let n = self.components.len();
         if i >= n || j >= n {

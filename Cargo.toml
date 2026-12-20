@@ -222,6 +222,11 @@ name = "hydrates_solids_vls"
 path = "rust/benches/hydrates_solids_vls.rs"
 harness = false
 
+[[bench]]
+name = "thermo_model_engine"
+path = "rust/benches/thermo_model_engine.rs"
+harness = false
+
 [lints.rust]
 unsafe_code = "forbid"
 

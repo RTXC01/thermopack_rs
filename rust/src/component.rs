@@ -12,6 +12,8 @@ pub struct Component {
     pub critical_temperature: f64,
     /// Critical pressure (Pa).
     pub critical_pressure: f64,
+    /// Normal boiling point (K) from `compdatadb.f90`.
+    pub normal_boiling_point: f64,
     /// Component database triple temperature used by the source UV solver.
     pub(crate) source_triple_temperature: f64,
     pub acentric_factor: f64,
@@ -21,6 +23,10 @@ pub struct Component {
     pub mu_dipole: f64,
     /// Quadrupole moment `[ÅD]` from `compdatadb.f90`.
     pub q_quadrupole: f64,
+    pub(crate) psat_code: u8,
+    pub(crate) antoine: [f64; 3],
+    pub(crate) antoine_t_min: f64,
+    pub(crate) antoine_t_max: f64,
     pub(crate) cp_type: u8,
     pub(crate) cp: [f64; 21],
     pub(crate) reference_enthalpy: f64,
@@ -32,6 +38,58 @@ impl Component {
     /// Source component-database triple temperature used to bound pure UV flashes.
     pub fn source_triple_temperature(&self) -> f64 {
         self.source_triple_temperature
+    }
+
+    /// Estimate pure-component vapour pressure (Pa) matching `ideal::EstPsat` / `eos::PsatEstPure`.
+    pub fn est_psat(&self, temperature: f64) -> Result<f64> {
+        crate::error::positive(temperature, "temperature")?;
+        let tc = self.critical_temperature;
+        let pc = self.critical_pressure;
+        let psat = match self.psat_code {
+            1 => {
+                if temperature > self.antoine_t_min && temperature < self.antoine_t_max {
+                    let denom = temperature + self.antoine[2];
+                    if denom == 0.0 || !denom.is_finite() {
+                        return Err(Error::InvalidInput(
+                            "invalid Antoine temperature denominator",
+                        ));
+                    }
+                    (self.antoine[0] - self.antoine[1] / denom).exp() * 133.3224
+                } else {
+                    (pc * (5.42 * (1.0 - tc / temperature)).exp()).max(1.0e-6)
+                }
+            }
+            2 => (pc * (5.42 * (1.0 - tc / temperature)).exp()).max(1.0e-6),
+            3 => {
+                let tr = temperature / tc;
+                let exponent = if temperature <= tc {
+                    let acf = self.acentric_factor;
+                    (4.92 * acf + 5.81) * tr.ln()
+                        - 0.0838
+                            * (4.92 * acf + 2.06)
+                            * (36.0 / tr - 35.0 - tr.powi(6) + 42.0 * tr.ln())
+                } else {
+                    let zc = self.critical_compressibility;
+                    let arg = -8.68 * (tr - 1.8 + 6.2 * zc).powi(2);
+                    let term = if arg > -30.0 { 10.0_f64.powf(arg) } else { 0.0 };
+                    -(16.26 - 73.85 * zc + 90.0 * zc * zc) * (1.0 - tr) / tr - term
+                };
+                pc * exponent.exp()
+            }
+            10 => {
+                let ln_pr = crate::hydrogen::ln_pvap_reduced(self.ident, temperature / tc)?;
+                ln_pr.exp() * pc
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "unsupported pure vapour-pressure correlation code",
+                ));
+            }
+        };
+        if !psat.is_finite() {
+            return Err(Error::InvalidInput("non-finite estimated vapour pressure"));
+        }
+        Ok(psat)
     }
 }
 

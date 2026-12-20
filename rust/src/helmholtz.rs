@@ -176,3 +176,83 @@ pub struct PurePressure {
     pub dv: f64,
     pub dn: f64,
 }
+
+/// Complete 10-block reduced extensive Helmholtz energy `F = A / (R T)` `[mol]`
+/// and all first and second `(T, V, n)` derivatives for any multicomponent EOS.
+///
+/// Row-major `nc * nc` storage is used for `f_nn`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelmholtzDerivatives {
+    /// Dimensionless reduced extensive Helmholtz energy `F = A / (R T)` `[mol]`.
+    pub f: f64,
+    /// `dF / dT` `[mol / K]`.
+    pub f_t: f64,
+    /// `dF / dV` `[mol / m^3]`.
+    pub f_v: f64,
+    /// `dF / dn_i` `[-]`.
+    pub f_n: Vec<f64>,
+    /// `d^2F / dT^2` `[mol / K^2]`.
+    pub f_tt: f64,
+    /// `d^2F / (dT dV)` `[mol / (K m^3)]`.
+    pub f_tv: f64,
+    /// `d^2F / (dT dn_i)` `[1 / K]`.
+    pub f_tn: Vec<f64>,
+    /// `d^2F / dV^2` `[mol / m^6]`.
+    pub f_vv: f64,
+    /// `d^2F / (dV dn_i)` `[1 / m^3]`.
+    pub f_vn: Vec<f64>,
+    /// `d^2F / (dn_i dn_j)` `[1 / mol]`, row-major `nc * nc`.
+    pub f_nn: Vec<f64>,
+}
+
+impl HelmholtzDerivatives {
+    /// Allocate an all-zero 10-block Helmholtz derivative container for `nc` components.
+    pub fn zeros(nc: usize) -> Self {
+        Self {
+            f: 0.0,
+            f_t: 0.0,
+            f_v: 0.0,
+            f_n: vec![0.0; nc],
+            f_tt: 0.0,
+            f_tv: 0.0,
+            f_tn: vec![0.0; nc],
+            f_vv: 0.0,
+            f_vn: vec![0.0; nc],
+            f_nn: vec![0.0; nc * nc],
+        }
+    }
+
+    /// Number of components `nc`.
+    #[inline]
+    pub fn nc(&self) -> usize {
+        self.f_n.len()
+    }
+
+    /// Check that all 10 derivative blocks contain finite numbers.
+    pub fn all_finite(&self) -> bool {
+        [self.f, self.f_t, self.f_v, self.f_tt, self.f_tv, self.f_vv]
+            .iter()
+            .all(|v| v.is_finite())
+            && self.f_n.iter().all(|v| v.is_finite())
+            && self.f_tn.iter().all(|v| v.is_finite())
+            && self.f_vn.iter().all(|v| v.is_finite())
+            && self.f_nn.iter().all(|v| v.is_finite())
+    }
+}
+
+impl From<PureHelmholtz> for HelmholtzDerivatives {
+    fn from(h: PureHelmholtz) -> Self {
+        Self {
+            f: h.value,
+            f_t: h.dt,
+            f_v: h.dv,
+            f_n: vec![h.dn],
+            f_tt: h.dtt,
+            f_tv: h.dtv,
+            f_tn: vec![h.dtn],
+            f_vv: h.dvv,
+            f_vn: vec![h.dvn],
+            f_nn: vec![h.dnn],
+        }
+    }
+}

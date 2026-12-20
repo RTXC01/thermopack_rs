@@ -609,6 +609,20 @@ impl PcSaft {
         self.multipol.as_ref().is_some_and(|m| m.is_active())
     }
 
+    /// Ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas(&self, index: usize) -> Result<&IdealGas> {
+        self.ideal
+            .get(index)
+            .ok_or(Error::InvalidInput("component index out of bounds"))
+    }
+
+    /// Mutable ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas_mut(&mut self, index: usize) -> Result<&mut IdealGas> {
+        self.ideal
+            .get_mut(index)
+            .ok_or(Error::InvalidInput("component index out of bounds"))
+    }
+
     /// Updates the pure-component association parameters for component `index`
     /// and atomically rebuilds the association parameter table.
     pub fn set_assoc_params(

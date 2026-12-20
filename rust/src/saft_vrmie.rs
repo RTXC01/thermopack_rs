@@ -726,6 +726,20 @@ impl SaftVrMie {
         self.association.has_sites()
     }
 
+    /// Ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas(&self, index: usize) -> Result<&IdealGas> {
+        self.ideal
+            .get(index)
+            .ok_or(Error::InvalidInput("component index out of bounds"))
+    }
+
+    /// Mutable ideal-gas heat capacity and reference state for component `index`.
+    pub fn ideal_gas_mut(&mut self, index: usize) -> Result<&mut IdealGas> {
+        self.ideal
+            .get_mut(index)
+            .ok_or(Error::InvalidInput("component index out of bounds"))
+    }
+
     /// Override association parameters `(scheme, eps [J/mol], beta [m^3])` for one component.
     pub fn set_assoc_params(
         &mut self,

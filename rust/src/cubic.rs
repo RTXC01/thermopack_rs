@@ -1193,7 +1193,7 @@ impl Cubic {
         )
     }
 
-    fn from_components(
+    pub(crate) fn from_components(
         kind: CubicKind,
         mut components: Vec<crate::component::Component>,
         requested: crate::AlphaCorrelation,

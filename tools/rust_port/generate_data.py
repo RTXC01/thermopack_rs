@@ -25,6 +25,14 @@ def compiled_components(path):
             values = dict(re.findall(r'(\w+)\s*=\s*"([^"]*)"', block))
             for key, value in re.findall(r'\b(\w+)\s*=\s*([+-]?[\d.]+(?:[eEdD][+-]?\d+)?)', block):
                 values[key] = float(value.replace('D', 'e').replace('d', 'e'))
+            if datatype == 'gendatadb':
+                ant_match = re.search(r'\bant\s*=\s*\(/(.*?)/\)', block, re.S)
+                if ant_match:
+                    values['ant'] = [float(v.strip().replace('D', 'e').replace('d', 'e'))
+                                     for v in ant_match[1].replace('&', '').split(',')]
+                    assert len(values['ant']) == 3
+                else:
+                    values['ant'] = [0.0, 0.0, 0.0]
             if datatype == 'cpdata':
                 if 'DEFAULT' not in values['ref'].upper():
                     continue
@@ -59,12 +67,17 @@ def generate():
             "molar_mass: " + number(baseline['mw']),
             "critical_temperature: " + number(baseline['Tc']),
             "critical_pressure: " + number(baseline['Pc']),
+            "normal_boiling_point: " + number(baseline['Tb']),
             "source_triple_temperature: " + number(baseline['Ttr']),
             "acentric_factor: " + number(baseline['acf']),
             "rackett_factor: " + number(baseline['Zra']),
             "critical_compressibility: " + number(baseline['Zc']),
             "mu_dipole: " + number(baseline.get('mu_dipole', 0.0)),
             "q_quadrupole: " + number(baseline.get('q_quadrupole', 0.0)),
+            "psat_code: " + str(int(baseline.get('psatcode', 2))),
+            "antoine: [" + ", ".join(map(number, baseline['ant'])) + "]",
+            "antoine_t_min: " + number(baseline.get('Tantmin', 0.0)),
+            "antoine_t_max: " + number(baseline.get('Tantmax', 0.0)),
             "cp_type: " + str(int(cp['cptype']) if cp else 0),
             "cp: [" + ", ".join(map(number, coefficients)) + "]",
             "reference_enthalpy: " + number(baseline['href']),

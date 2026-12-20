@@ -104,6 +104,11 @@ impl MultiparameterIdealMixture {
         self.components.len()
     }
 
+    /// Pure NIST multiparameter constituent models.
+    pub fn components(&self) -> &[Multiparameter] {
+        &self.components
+    }
+
     /// Evaluate the residual TP ideal-mixture rule on a stable homogeneous
     /// liquid or vapor branch. Every constituent is evaluated at common T/P,
     /// including constituents with zero mole fraction, as in the source.

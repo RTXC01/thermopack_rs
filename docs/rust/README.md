@@ -234,3 +234,10 @@ The [pure MBWR coexistence notes](mbwr-coexistence.md) cover bounded vapor/liqui
 The [PC-SAFT gradient measurements](pc-saft-mole-performance.md) compare
 prepared and fresh analytic gradients with the former Rust finite differences
 and the original internal Fortran kernel on a frozen 32-profile workload.
+
+The [unified thermodynamic model engine notes](thermo-model-engine.md) cover
+static-dispatch `ThermoEos` / `ThermoModel`, `IdealEos`, `eosdata`, `eoslibinit`,
+`eos`/`eostv`/`single_phase`, all 8 Michelsen `state_functions` matrices and
+two-phase derivatives, generic and fluid-solid `speed_of_sound`, `consistency`,
+`thermo_utils`, live exact-source qualification, release benchmarks, and explicit
+PR 8 / PR 9 / PR 10 boundaries.

@@ -565,6 +565,36 @@ impl ExtCsp {
         }
     }
 
+    /// Evaluate reference `d^3(alpr)/d(v0)^3` at unit mole `(t0, v0)`.
+    fn reference_alpr_vvv(&self, t0: f64, v0: f64) -> Result<f64> {
+        match &self.reference {
+            ReferenceBackend::Multiparameter(meos) => meos.prepare(t0)?.fres_vvv(v0, 1.0),
+            ReferenceBackend::Cubic(cb) => {
+                let st = cb.prepare(t0, &[1.0])?;
+                let d2p_dv2 = st.pressure_second_derivative(v0)?;
+                let ideal_d2p = 2.0 * R * t0 / (v0 * v0 * v0);
+                Ok((ideal_d2p - d2p_dv2) / (R * t0))
+            }
+            ReferenceBackend::Mbwr { model, .. } => model.prepare(t0)?.fres_vvv(v0, 1.0),
+        }
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9].
+    pub fn fres_vvv(&self, t: f64, volume: f64, moles: &[f64]) -> Result<f64> {
+        positive(t, "temperature")?;
+        positive(volume, "volume")?;
+        let (n_tot, _) = self.validate_moles(moles)?;
+        let (h, f_shape) = self.shape_factors(t, moles)?;
+        let t0 = (n_tot * t) / f_shape;
+        let v0 = volume / h;
+        let a_vvv = self.reference_alpr_vvv(t0, v0)?;
+        let f_vvv = n_tot * a_vvv / (h * h * h);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite ExtCSP F_VVV"));
+        }
+        Ok(f_vvv)
+    }
+
     /// Solve reference EOS molar volume `v0` `[m^3/mol]` at `(t0, p0, phase)`.
     fn reference_volume(&self, t0: f64, p0: f64, phase: Phase) -> Result<f64> {
         match &self.reference {

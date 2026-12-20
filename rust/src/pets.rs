@@ -19,6 +19,12 @@ use crate::{
 };
 use std::f64::consts::PI;
 const NA: f64 = 6.02214076e23;
+const KB_CONST: f64 = 1.380649e-23;
+const H_CONST: f64 = 6.626069311e-34;
+
+/// Dimensionless van der Waals attractive energy parameter for PeTS
+/// (`saft_interface::alpha` in `src/saft_interface.f90:1075`).
+pub const PETS_ALPHA_VDW: f64 = 0.73463521003968;
 const A: [f64; 7] = [
     0.690603404,
     1.189317012,
@@ -45,6 +51,9 @@ pub use equilibrium::{PetsEquilibrium, PetsVolumeIteration, PureCriticalPoint};
 #[path = "pets_flash.rs"]
 mod flash;
 pub use flash::PetsEquilibriumTv;
+
+#[path = "pets_response.rs"]
+mod response;
 
 /// Pure-argon PeTS parameters and owned ideal-gas reference state.
 #[derive(Debug, Clone)]
@@ -134,6 +143,31 @@ impl Pets {
     pub fn ideal_gas_mut(&mut self) -> &mut IdealGas {
         &mut self.ideal
     }
+    pub fn molar_mass(&self) -> f64 {
+        self.molar_mass
+    }
+    /// Dimensionless van der Waals attractive energy parameter (`saft_interface::alpha`).
+    pub fn alpha_vdw() -> f64 {
+        PETS_ALPHA_VDW
+    }
+    /// Thermal de Broglie wavelength (m) (`saft_interface::de_Broglie_wavelength`).
+    pub fn de_broglie_wavelength(&self, t: f64) -> Result<f64> {
+        positive(t, "temperature")?;
+        let mass = self.molar_mass / NA;
+        let denom = (2.0 * PI * mass * KB_CONST * t).sqrt();
+        let lambda = H_CONST / denom;
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return Err(Error::InvalidInput("non-finite de Broglie wavelength"));
+        }
+        Ok(lambda)
+    }
+    /// Estimated critical temperature (K) and critical molar volume (m^3/mol)
+    /// (`saft_interface::estimate_critical_parameters`).
+    pub fn estimated_critical_parameters(&self) -> (f64, f64) {
+        let tc = 1.086 * self.epsilon_k;
+        let vc = (self.sigma * self.sigma * self.sigma * NA) / 0.319;
+        (tc, vc)
+    }
     pub fn prepare(&self, t: f64) -> Result<PreparedPets<'_>> {
         positive(t, "temperature")?;
         let b = 3.052785558 * self.epsilon_k;
@@ -189,6 +223,20 @@ impl Pets {
     pub fn residual_helmholtz(&self, t: f64, volume: f64, moles: f64) -> Result<PureHelmholtz> {
         self.prepare(t)?.residual_helmholtz(volume, moles)
     }
+    /// Reduced **molar** hard-sphere Helmholtz contribution and all `(T, V, n)`
+    /// partial derivatives (`pets::alpha_hs_TVn` / `saft_interface::calc_saft_hard_sphere`).
+    pub fn hard_sphere_tvn(&self, t: f64, volume: f64, moles: f64) -> Result<PureHelmholtz> {
+        self.prepare(t)?.hard_sphere_tvn(volume, moles)
+    }
+    /// Reduced **molar** dispersion Helmholtz contribution and all `(T, V, n)`
+    /// partial derivatives (`pets::alpha_disp_TVn` / `saft_interface::calc_saft_dispersion`).
+    pub fn dispersion_tvn(&self, t: f64, volume: f64, moles: f64) -> Result<PureHelmholtz> {
+        self.prepare(t)?.dispersion_tvn(volume, moles)
+    }
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9].
+    pub fn fres_vvv(&self, t: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.prepare(t)?.fres_vvv(volume, moles)
+    }
     pub fn pressure_tv(&self, t: f64, volume: f64, moles: f64) -> Result<PurePressure> {
         self.prepare(t)?.pressure_tv(volume, moles)
     }
@@ -223,6 +271,74 @@ impl Pets {
         self.prepare(t)?.baseline_speed_of_sound_tv(v, n)
     }
 
+    /// Pair potential divided by k (K) and radial force divided by k (K/m),
+    /// applying the `saft_interface::potential` default reduced cap (`500.0 * epsilon_k`).
+    pub fn pair_potential(&self, distance: f64) -> Result<(f64, f64)> {
+        self.pair_potential_with_cap(distance, 500.0)
+    }
+    /// Pair potential divided by k (K) and radial force divided by k (K/m),
+    /// capping the potential at `max_pot_val * epsilon_k` (`saft_interface::potential`).
+    pub fn pair_potential_with_cap(&self, distance: f64, max_pot_val: f64) -> Result<(f64, f64)> {
+        positive(distance, "pair separation")?;
+        positive(max_pot_val, "max reduced potential")?;
+        let cap = max_pot_val * self.epsilon_k;
+        if distance >= 2.5 * self.sigma {
+            return Ok((0.0, 0.0));
+        }
+        let r = self.sigma / distance;
+        let r6 = crate::numerics::ipow(r, 6);
+        let r12 = r6 * r6;
+        let cut_inv = 1_f64 / 2.5;
+        let cut = 4.0
+            * self.epsilon_k
+            * (crate::numerics::ipow(cut_inv, 12) - crate::numerics::ipow(cut_inv, 6));
+        let raw_pot = 4.0 * self.epsilon_k * (r12 - r6) - cut;
+        let pot = if !raw_pot.is_finite() || raw_pot > cap {
+            cap
+        } else {
+            raw_pot
+        };
+        let force = 24.0 * self.epsilon_k / distance * (2.0 * r12 - r6);
+        if !force.is_finite() {
+            return Err(Error::InvalidInput("non-finite pair force"));
+        }
+        Ok((pot, force))
+    }
+    /// Source `saft_interface::potential` vector wrapper with optional reduced cap
+    /// (defaults to `500.0`) and cutoff short-circuit convention.
+    pub fn pair_potential_into(
+        &self,
+        distances: &[f64],
+        max_pot_val: Option<f64>,
+        values: &mut [f64],
+        mut forces: Option<&mut [f64]>,
+    ) -> Result<()> {
+        let cap_reduced = max_pot_val.unwrap_or(500.0);
+        positive(cap_reduced, "max reduced potential")?;
+        if values.len() != distances.len()
+            || forces.as_ref().is_some_and(|v| v.len() != distances.len())
+            || distances.iter().any(|r| !r.is_finite() || *r <= 0.0)
+        {
+            return Err(Error::InvalidInput(
+                "positive separations and matching potential buffers required",
+            ));
+        }
+        values.fill(0.0);
+        if let Some(f) = forces.as_deref_mut() {
+            f.fill(0.0);
+        }
+        for (i, &r) in distances.iter().enumerate() {
+            if r >= 2.5 * self.sigma {
+                break;
+            }
+            let (value, force) = self.pair_potential_with_cap(r, cap_reduced)?;
+            values[i] = value;
+            if let Some(f) = forces.as_deref_mut() {
+                f[i] = force;
+            }
+        }
+        Ok(())
+    }
     /// Pair potential divided by k (K), and radial force divided by k (K/m).
     /// At/above 2.5 sigma both are zero.
     pub fn potential(&self, distance: f64) -> Result<(f64, f64)> {
@@ -487,6 +603,86 @@ impl PreparedPets<'_> {
         self.residual_density(moles / volume)?
             .extensive(volume, moles)
     }
+    /// Reduced **molar** hard-sphere Helmholtz contribution and all `(T, V, n)`
+    /// partial derivatives (`pets::alpha_hs_TVn`).
+    pub fn hard_sphere_tvn(&self, volume: f64, moles: f64) -> Result<PureHelmholtz> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let hs = self.contributions(moles / volume)?.hard_sphere;
+        molar_density_to_tvn(hs, volume, moles)
+    }
+    /// Reduced **molar** dispersion Helmholtz contribution and all `(T, V, n)`
+    /// partial derivatives (`pets::alpha_disp_TVn`).
+    pub fn dispersion_tvn(&self, volume: f64, moles: f64) -> Result<PureHelmholtz> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let disp = self.contributions(moles / volume)?.dispersion;
+        molar_density_to_tvn(disp, volume, moles)
+    }
+    /// Analytic third molar-density derivative `d^3(alpha_res)/d(rho)^3` [m^9/mol^3].
+    pub fn residual_density_third(&self, rho: f64) -> Result<f64> {
+        if !rho.is_finite() || rho < 0.0 {
+            return Err(Error::InvalidInput("nonnegative molar density required"));
+        }
+        let p = self.packing;
+        let e = rho * p;
+        if !(0.0..1.0).contains(&e) {
+            return Err(Error::InvalidInput(
+                "PeTS packing fraction must be below one",
+            ));
+        }
+        let free = 1.0 - e;
+        let em1 = e - 1.0;
+        let hs_eee = 12.0 * (e - 3.0) / crate::numerics::ipow(em1, 5);
+        let (_, _, i1ee, i1eee) = polynomial_third(e, &A);
+        let (i2, i2e, i2ee, i2eee) = polynomial_third(e, &B);
+        let free4 = crate::numerics::ipow(free, 4);
+        let o = (8.0 * e - 2.0 * e * e) / free4;
+        let c = 1.0 / (1.0 + o);
+        let oe = (-4.0 * e * e + 20.0 * e + 8.0) / (free4 * free);
+        let oee = (-12.0 * e * e + 72.0 * e + 60.0) / (free4 * free * free);
+        let oeee = (-48.0 * e * e + 336.0 * e + 432.0) / (free4 * free * free * free);
+        let c2 = c * c;
+        let ce = -oe * c2;
+        let cee = 2.0 * ce * ce / c - oee * c2;
+        let ceee = 4.0 * ce * cee / c - 2.0 * (ce * ce * ce) / c2 - oeee * c2 - 2.0 * oee * c * ce;
+        let dee = cee * i2 + 2.0 * ce * i2e + c * i2ee;
+        let deee = ceee * i2 + 3.0 * cee * i2e + 3.0 * ce * i2ee + c * i2eee;
+        let q = self.q;
+        let q2 = q * q;
+        let wee = 2.0 * i1ee * q + dee * q2;
+        let weee = 2.0 * i1eee * q + deee * q2;
+        let p2 = p * p;
+        let p3 = p2 * p;
+        let wrr = wee * p2;
+        let wrrr = weee * p3;
+        let a_rrr = hs_eee * p3 + self.dispersion_factor * (3.0 * wrr + rho * wrrr);
+        if !a_rrr.is_finite() {
+            return Err(Error::InvalidInput(
+                "non-finite PeTS third density derivative",
+            ));
+        }
+        Ok(a_rrr)
+    }
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9].
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let rho = moles / volume;
+        let d = self.residual_density(rho)?;
+        let a_rrr = self.residual_density_third(rho)?;
+        let v2 = volume * volume;
+        let v4 = v2 * v2;
+        let n2 = moles * moles;
+        let n3 = n2 * moles;
+        let n4 = n2 * n2;
+        let f_vvv =
+            -6.0 * n2 / v4 * d.drho - 6.0 * n3 / (v4 * volume) * d.drhorho - n4 / (v4 * v2) * a_rrr;
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite PeTS F_VVV"));
+        }
+        Ok(f_vvv)
+    }
     pub fn pressure_tv(&self, v: f64, n: f64) -> Result<PurePressure> {
         let f = self.residual_helmholtz(v, n)?;
         self.pressure_from(f, v, n)
@@ -570,4 +766,41 @@ fn polynomial(e: f64, c: &[f64; 7]) -> (f64, f64, f64) {
         p = p * e + coefficient;
     }
     (p, dp, ddp)
+}
+
+fn polynomial_third(e: f64, c: &[f64; 7]) -> (f64, f64, f64, f64) {
+    let (mut p, mut dp, mut ddp, mut dddp) = (c[6], 0.0, 0.0, 0.0);
+    for &coefficient in c[..6].iter().rev() {
+        dddp = dddp * e + 3.0 * ddp;
+        ddp = ddp * e + 2.0 * dp;
+        dp = dp * e + p;
+        p = p * e + coefficient;
+    }
+    (p, dp, ddp, dddp)
+}
+
+/// Convert a molar reduced Helmholtz density jet `alpha(T, rho = n / V)` into
+/// `(T, V, n)` partial derivatives of the **molar** quantity `alpha`
+/// (matching `pets::alpha_hs_TVn` and `pets::alpha_disp_TVn`).
+fn molar_density_to_tvn(d: DensityHelmholtz, v: f64, n: f64) -> Result<PureHelmholtz> {
+    let rho = n / v;
+    let inv_v = 1.0 / v;
+    let inv_v2 = inv_v * inv_v;
+    let rho_inv_v = rho * inv_v;
+    let out = PureHelmholtz {
+        value: d.value,
+        dt: d.dt,
+        dv: -rho_inv_v * d.drho,
+        dn: inv_v * d.drho,
+        dtt: d.dtt,
+        dtv: -rho_inv_v * d.dtrho,
+        dtn: inv_v * d.dtrho,
+        dvv: 2.0 * rho * inv_v2 * d.drho + rho_inv_v * rho_inv_v * d.drhorho,
+        dvn: -inv_v2 * d.drho - rho * inv_v2 * d.drhorho,
+        dnn: inv_v2 * d.drhorho,
+    };
+    if out.values().iter().any(|x| !x.is_finite()) {
+        return Err(Error::InvalidInput("non-finite molar PeTS TVn derivatives"));
+    }
+    Ok(out)
 }

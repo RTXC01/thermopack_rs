@@ -719,6 +719,16 @@ impl MultipolParams {
         if !w0.is_finite() || w0 == 0.0 {
             return Err(Error::InvalidInput("singular multipolar Pade denominator"));
         }
+        if order == 3 {
+            let q = (u * u) / (u - v);
+            if ![q.f0, q.f1, q.f2, q.f3, q.f12, q.f13, q.f23, q.f123]
+                .iter()
+                .all(|val| val.is_finite())
+            {
+                return Err(Error::InvalidInput("non-finite multipolar Pade result"));
+            }
+            return Ok(q);
+        }
         let r = u.f0 / w0;
         let f0 = u.f0 * r;
         if !r.is_finite() || !f0.is_finite() {
@@ -1457,6 +1467,37 @@ impl MultipolParams {
         }
 
         Ok(out)
+    }
+
+    /// Analytic third volume derivative `F_mp_VVV = d^3(A_mp / (R T)) / dV^3` `[mol / m^9]`.
+    pub fn fres_vvv(&self, t: f64, v: f64, n: &[f64]) -> Result<f64> {
+        let sumn = validate_state(t, v, n, self.nc)?;
+        if !self.is_active() {
+            return Ok(0.0);
+        }
+        let v_u = v / sumn;
+        let t_hd = HyperDual::with_order(t, 3);
+        let v_hd = HyperDual {
+            f0: v_u,
+            f1: 1.0,
+            f2: 1.0,
+            f3: 1.0,
+            f12: 0.0,
+            f13: 0.0,
+            f23: 0.0,
+            f123: 0.0,
+            order: 3,
+        };
+        let n_hd: Vec<HyperDual> = n
+            .iter()
+            .map(|&ni| HyperDual::with_order(ni / sumn, 3))
+            .collect();
+        let res = self.eval_hyperdual(t_hd, v_hd, &n_hd, true)?;
+        let f_vvv = res.f123 / (sumn * sumn);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite multipolar F_VVV"));
+        }
+        Ok(f_vvv)
     }
 }
 

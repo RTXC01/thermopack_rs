@@ -11,14 +11,16 @@ use crate::chain_rule::PackingFractionDerivatives;
 use crate::error::{Error, Result, positive};
 use crate::hardsphere_wca::{
     CavityPreparedTemp, hard_sphere_diameter, packing_fraction_vdw_no_segments, pure_eta_per_rho,
-    pure_hard_sphere_density, pure_hard_sphere_eta,
+    pure_hard_sphere_density, pure_hard_sphere_eta, pure_hard_sphere_eta_third,
 };
 use crate::helmholtz::{DensityHelmholtz, PureHelmholtz, PurePressure};
+use crate::hyperdual::HyperDual;
 use crate::ljs::{
     ALPHA_LJS, ARGON_EPS, ARGON_SIGMA, LjsState, LjsTpState, LjsTvState, LjsVolumeIteration,
-    baseline_saft_volume_iteration, estimate_ljs_critical_parameters, evaluate_tp_state,
-    evaluate_tv_state, ljs_pair_potential, ljs_potential_reduced, safe_tanh_derivs,
-    select_physical_volume, solve_physical_volumes,
+    baseline_saft_volume_iteration, density_third_to_fres_vvv, estimate_ljs_critical_parameters,
+    evaluate_tp_state, evaluate_tv_state, hd_from_derivs, hd_var, ljs_pair_potential,
+    ljs_potential_reduced, safe_tanh_derivs, select_physical_volume, solve_physical_volumes,
+    tanh_univariate,
 };
 
 /// The reduced WCA potential split separation, `2^(1/6)`.
@@ -422,6 +424,60 @@ pub fn wca_term(
     ))
 }
 
+fn wca_term_hd(index: usize, eps_divk: f64, yv: &[[f64; 3]; 3], rho: HyperDual) -> HyperDual {
+    let term = match index {
+        1 => {
+            let c = &A1_COEFFICIENTS;
+            let p0 = c[0] * yv[0][0] + c[1] * yv[1][0] + c[2] * yv[2][0];
+            let p1 = c[3] * yv[0][0] + c[4] * yv[1][0] + c[5] * yv[2][0];
+            let p2 = c[6] * yv[0][0] + c[7] * yv[1][0] + c[8] * yv[2][0];
+            let p3 = c[9] * yv[0][0] + c[10] * yv[1][0] + c[11] * yv[2][0];
+            let r2 = rho * rho;
+            let r3 = r2 * rho;
+            let r4 = r2 * r2;
+            rho * p0 + r2 * p1 + r3 * p2 + r4 * p3
+        }
+        2 => {
+            let c = &A2_COEFFICIENTS;
+            let p0 = c[0] * yv[0][0] + c[1] * yv[1][0] + c[2] * yv[2][0];
+            let p1 = c[3] * yv[0][0] + c[4] * yv[1][0] + c[5] * yv[2][0];
+            let p2 = c[6] * yv[0][0] + c[7] * yv[1][0] + c[8] * yv[2][0];
+            let p3 = c[9] * yv[0][0] + c[10] * yv[1][0] + c[11] * yv[2][0];
+            let u = (rho.pow_real(c[13]) + rho.pow_real(p3) * p2) * p1;
+            let tanhu = tanh_univariate(u);
+            rho * p0 - rho * (p0 + c[12]) * tanhu
+        }
+        3 => {
+            let c = &A3_COEFFICIENTS;
+            let p0 = c[0] * yv[0][0] + c[1] * yv[1][0] + c[2] * yv[2][0];
+            let p2 = c[3] * yv[0][0] + c[4] * yv[1][0];
+            let p1 = c[5] * yv[0][0] + c[6] * yv[1][0] + c[7] * yv[2][0];
+            let p3 = c[8] * yv[0][0] + c[9] * yv[1][0];
+            let p4 = c[11] * yv[0][0] + c[12] * yv[1][0];
+            let r_arg = rho.pow_real(p3) * p1 + rho.pow_real(p4) * p2;
+            let tanhr = HyperDual::with_order(1.0, 3) + tanh_univariate(r_arg) * c[10];
+            rho * p0 * tanhr
+        }
+        _ => {
+            let c = &A4_COEFFICIENTS;
+            let p0 = c[0] * yv[0][0] + c[1] * yv[1][0] + c[2] * yv[2][0];
+            let p1 = c[3] * yv[0][0] + c[4] * yv[1][0] + c[5] * yv[2][0];
+            let p2 = c[6] * yv[0][0] + c[7] * yv[1][0] + c[8] * yv[2][0];
+            let p3 = c[9] * yv[0][0] + c[10] * yv[1][0] + c[11] * yv[2][0];
+            let k = rho.pow_real(c[13]) * p3;
+            let tanhk = tanh_univariate(k);
+            rho.pow_real(c[12] + 1.0) * p0 + rho * p1 + rho * p2 * tanhk
+        }
+    };
+    let prefactor = match index {
+        1 => 2.0 * std::f64::consts::PI * eps_divk,
+        2 => eps_divk * eps_divk,
+        3 => eps_divk * eps_divk * eps_divk,
+        _ => eps_divk * eps_divk * eps_divk * eps_divk,
+    };
+    term * prefactor
+}
+
 /// Molar WCA perturbation term `a_i(T, rho)` (before dividing by `T^i`) and
 /// its `(T, rho)` derivatives.
 #[allow(clippy::too_many_arguments)]
@@ -687,6 +743,11 @@ impl LjsWca {
     ) -> Result<PureHelmholtz> {
         self.prepare(temperature)?
             .residual_helmholtz_tvn(volume, moles)
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.prepare(temperature)?.fres_vvv(volume, moles)
     }
 
     /// Molar reduced hard-sphere contribution and all 10 `(T, V, n)` derivatives
@@ -967,6 +1028,44 @@ impl PreparedLjsWca {
         positive(moles, "mole number")?;
         self.residual_density(moles / volume)?
             .extensive(volume, moles)
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let rho = moles / volume;
+        let r = hd_var(rho);
+        let mut total = HyperDual::with_order(0.0, 3);
+        if self.control.enable_hard_sphere {
+            let eta = self.eta_per_rho * rho;
+            let s = self.eta_per_rho;
+            let (hs, hs_e, hs_ee, hs_eee) =
+                pure_hard_sphere_eta_third(eta, self.control.kolafa_pure_reference)?;
+            total = total + hd_from_derivs(hs, hs_e * s, hs_ee * s * s, hs_eee * s * s * s);
+            if let Some(cav) = &self.cavity {
+                let (c, c_e, c_ee, c_eee) = cav.evaluate_eta_third(eta)?;
+                total = total + hd_from_derivs(c, c_e * s, c_ee * s * s, c_eee * s * s * s);
+            }
+        }
+        let rho_star = r * self.rho_star_per_rho;
+        let inv_t = 1.0 / self.temperature;
+        let mut inv_t_pow = inv_t;
+        let enabled = [
+            self.control.enable_a1,
+            self.control.enable_a2,
+            self.control.enable_a3,
+            self.control.enable_a4,
+        ];
+        let yv = distance_basis(self.y);
+        for (slot, &on) in enabled.iter().enumerate() {
+            if on {
+                let term = wca_term_hd(slot + 1, self.eps, &yv, rho_star);
+                total = total + term * inv_t_pow;
+            }
+            inv_t_pow *= inv_t;
+        }
+        density_third_to_fres_vvv(total.f1, total.f12, total.f123, volume, moles)
     }
 
     /// Molar reduced hard-sphere contribution and all 10 `(T, V, n)` derivatives.

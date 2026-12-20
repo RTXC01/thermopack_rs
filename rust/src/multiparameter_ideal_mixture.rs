@@ -1,12 +1,12 @@
-//! Residual TP ideal-mixture rule over pure NIST multiparameter models.
+//! Residual and total TP ideal-mixture rule over pure NIST multiparameter models.
 //!
-//! This ports internal component kernels only. The original public
-//! `NIST_MEOS_MIX` constructor is broken in this fork; this module does not
-//! claim parity for total caloric properties, flashes, or global stability.
 //! Ported from `src/multiparameter_idealmix.f90` and `multiparameter_base.f90`.
 //! Copyright thermotools and Contributors. Apache-2.0.
 
 use crate::error::positive;
+use crate::helmholtz::HelmholtzDerivatives;
+use crate::ideal_eos::LOG_CUTOFF;
+use crate::multiparameter::MeosReferenceState;
 use crate::{Error, Multiparameter, Phase, R, Result};
 
 /// Mixture assembled from the NIST pure-fluid multiparameter fits supported by
@@ -55,6 +55,92 @@ pub struct MultiparameterIdealMixtureState {
     pub ln_fugacity_coefficients_composition_derivatives: Vec<Vec<f64>>,
 }
 
+/// Total TP thermodynamic state for one homogeneous ideal-mixture-rule state
+/// over pure NIST multiparameter models at arbitrary positive mole numbers `n`.
+///
+/// Extensive quantities (`volume`, `enthalpy`, `entropy`, `gibbs_energy`,
+/// `internal_energy`, `helmholtz_energy`, `heat_capacity_p`, `heat_capacity_v`)
+/// scale linearly with `total_moles` (`sum(n_i)`), and their `*_dn` vectors are
+/// exact unconstrained partial-molar derivatives `(dQ / dn_i)_{T,P,n_{j!=i}}`.
+/// Intensive quantities (`compressibility_factor`, `ln_fugacity_coefficients`)
+/// are homogeneous of degree 0 in `n`, with `compressibility_factor_dn[i] = (Z_i - Z) / total_moles`
+/// and `ln_fugacity_coefficients_dn[i][j] = 0`.
+#[derive(Debug, Clone)]
+pub struct MultiparameterIdealMixtureTotalState {
+    pub temperature: f64,
+    pub pressure: f64,
+    pub phase_found: Phase,
+    pub total_moles: f64,
+    pub moles: Vec<f64>,
+    pub mole_fractions: Vec<f64>,
+    pub component_volumes: Vec<f64>,
+    pub component_compressibility_factors: Vec<f64>,
+    /// Extensive mixture volume `V = sum(n_i v_i)` `[m^3]`.
+    pub volume: f64,
+    pub volume_dt: f64,
+    pub volume_dp: f64,
+    /// Partial molar volumes `dV / dn_i = v_i` `[m^3/mol]`.
+    pub volume_dn: Vec<f64>,
+    /// Compressibility factor `Z = P V / (N R T)` `[-]`.
+    pub compressibility_factor: f64,
+    pub compressibility_factor_dt: f64,
+    pub compressibility_factor_dp: f64,
+    /// Unconstrained mole derivative `dZ / dn_i = (Z_i - Z) / N` `[1/mol]`.
+    pub compressibility_factor_dn: Vec<f64>,
+    /// Extensive total enthalpy `H = sum(n_i h_i)` `[J]`.
+    pub enthalpy: f64,
+    pub enthalpy_dt: f64,
+    pub enthalpy_dp: f64,
+    /// Partial molar enthalpies `dH / dn_i = h_i` `[J/mol]`.
+    pub enthalpy_dn: Vec<f64>,
+    /// Extensive residual enthalpy `H^res = sum(n_i h_i^res)` `[J]`.
+    pub residual_enthalpy: f64,
+    pub residual_enthalpy_dt: f64,
+    pub residual_enthalpy_dp: f64,
+    pub residual_enthalpy_dn: Vec<f64>,
+    /// Extensive total entropy `S = sum(n_i s_i) - R sum(n_i ln(x_i))` `[J/K]`.
+    pub entropy: f64,
+    pub entropy_dt: f64,
+    pub entropy_dp: f64,
+    /// Partial molar entropies `dS / dn_i = s_i - R ln(max(x_i, 1e-100))` `[J/(mol K)]`.
+    pub entropy_dn: Vec<f64>,
+    /// Extensive residual entropy `S^res = sum(n_i s_i^res)` `[J/K]`.
+    pub residual_entropy: f64,
+    pub residual_entropy_dt: f64,
+    pub residual_entropy_dp: f64,
+    pub residual_entropy_dn: Vec<f64>,
+    /// Extensive total Gibbs energy `G = H - T S` `[J]`.
+    pub gibbs_energy: f64,
+    pub gibbs_energy_dt: f64,
+    pub gibbs_energy_dp: f64,
+    /// Chemical potentials `mu_i = dG / dn_i = g_i + R T ln(max(x_i, 1e-100))` `[J/mol]`.
+    pub chemical_potentials: Vec<f64>,
+    /// Extensive residual Gibbs energy `G^res = sum(n_i g_i^res)` `[J]`.
+    pub residual_gibbs_energy: f64,
+    pub residual_gibbs_energy_dt: f64,
+    pub residual_gibbs_energy_dp: f64,
+    pub residual_gibbs_energy_dn: Vec<f64>,
+    /// Extensive total internal energy `U = H - P V` `[J]`.
+    pub internal_energy: f64,
+    /// Extensive total Helmholtz energy `A = G - P V` `[J]`.
+    pub helmholtz_energy: f64,
+    /// Extensive isobaric heat capacity `Cp = (dH/dT)_{P,n}` `[J/K]`.
+    pub heat_capacity_p: f64,
+    /// Extensive isochoric heat capacity `Cv = Cp + T (dV/dT)_P^2 / (dV/dP)_T` `[J/K]`.
+    pub heat_capacity_v: f64,
+    /// Single-phase physical speed of sound `[m/s]`, when `Cp > 0`, `Cv > 0`, and `dV/dP < 0`.
+    pub speed_of_sound: Option<f64>,
+    /// Natural log of pure-component fugacity coefficients `ln(phi_i)` `[-]`.
+    pub ln_fugacity_coefficients: Vec<f64>,
+    pub ln_fugacity_coefficients_dt: Vec<f64>,
+    pub ln_fugacity_coefficients_dp: Vec<f64>,
+    /// Unconstrained mole derivatives `d(ln phi_i) / dn_j = 0` (row-major `nc * nc`).
+    pub ln_fugacity_coefficients_dn: Vec<f64>,
+    /// Unconstrained chemical-potential mole derivatives `d(mu_i) / dn_j` `[J/mol^2]`
+    /// (row-major `nc * nc`, using `LOG_CUTOFF` for `n_i == 0`).
+    pub chemical_potentials_dn: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ComponentState {
     volume: f64,
@@ -100,6 +186,34 @@ impl MultiparameterIdealMixture {
         Ok(Self { components: models })
     }
 
+    /// Construct from the exact NIST components supported by the source
+    /// allocator: `C3`, `R134A`, `N-H2`, `O-H2`, and `P-H2`, and apply a
+    /// multiparameter enthalpy/entropy reference state to every constituent.
+    pub fn with_reference_state(
+        components: &[&str],
+        ref_state: MeosReferenceState,
+    ) -> Result<Self> {
+        let mut mix = Self::new(components)?;
+        mix.set_reference_state(ref_state)?;
+        Ok(mix)
+    }
+
+    /// Apply a multiparameter reference state atomically to every constituent.
+    pub fn set_reference_state(&mut self, ref_state: MeosReferenceState) -> Result<()> {
+        let mut updated = self.components.clone();
+        for comp in &mut updated {
+            comp.set_reference_state(ref_state)?;
+        }
+        self.components = updated;
+        Ok(())
+    }
+
+    /// Active reference state (from the first constituent; uniform across the mixture
+    /// when configured via `with_reference_state` / `set_reference_state`).
+    pub fn reference_state(&self) -> MeosReferenceState {
+        self.components[0].reference_state()
+    }
+
     pub fn component_count(&self) -> usize {
         self.components.len()
     }
@@ -107,6 +221,23 @@ impl MultiparameterIdealMixture {
     /// Pure NIST multiparameter constituent models.
     pub fn components(&self) -> &[Multiparameter] {
         &self.components
+    }
+
+    /// Mixture molar mass `[kg/mol]` for the supplied mole fractions (or mole numbers, normalized).
+    pub fn molar_mass(&self, moles: &[f64]) -> Result<f64> {
+        if moles.len() != self.components.len() || moles.iter().any(|x| !x.is_finite() || *x < 0.) {
+            return Err(Error::InvalidInput(
+                "finite nonnegative mole amounts matching components required",
+            ));
+        }
+        let total: f64 = moles.iter().sum();
+        positive(total, "total moles")?;
+        Ok(self
+            .components
+            .iter()
+            .zip(moles)
+            .map(|(c, &n)| (n / total) * c.molar_mass())
+            .sum())
     }
 
     /// Evaluate the residual TP ideal-mixture rule on a stable homogeneous
@@ -288,5 +419,406 @@ impl MultiparameterIdealMixture {
             ));
         }
         Ok(output)
+    }
+
+    /// Evaluate the total TP ideal-mixture state (ideal + residual + ideal mixing
+    /// entropy) with full unconstrained mole-number derivatives at arbitrary
+    /// positive mole numbers `moles`.
+    ///
+    /// Supports `Phase::Liquid`, `Phase::Vapor`, and `Phase::MinimumGibbs`
+    /// (which compares converged liquid and vapor total Gibbs energy).
+    pub fn total_tp(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        moles: &[f64],
+        phase: Phase,
+    ) -> Result<MultiparameterIdealMixtureTotalState> {
+        positive(temperature, "temperature")?;
+        positive(pressure, "pressure")?;
+        if moles.len() != self.components.len() {
+            return Err(Error::InvalidInput(
+                "mole-number length does not match components",
+            ));
+        }
+        if moles.iter().any(|x| !x.is_finite() || *x < 0.) {
+            return Err(Error::InvalidInput(
+                "mole numbers must be finite and nonnegative",
+            ));
+        }
+        let total_moles: f64 = moles.iter().sum();
+        positive(total_moles, "total moles")?;
+        if phase == Phase::MinimumGibbs {
+            let liq = self.total_tp_phase(temperature, pressure, moles, total_moles, Phase::Liquid);
+            let vap = self.total_tp_phase(temperature, pressure, moles, total_moles, Phase::Vapor);
+            return match (liq, vap) {
+                (Ok(l), Ok(v)) => {
+                    if l.gibbs_energy <= v.gibbs_energy {
+                        Ok(l)
+                    } else {
+                        Ok(v)
+                    }
+                }
+                (Ok(l), Err(_)) => Ok(l),
+                (Err(_), Ok(v)) => Ok(v),
+                (Err(e), Err(_)) => Err(e),
+            };
+        }
+        self.total_tp_phase(temperature, pressure, moles, total_moles, phase)
+    }
+
+    fn total_tp_phase(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        moles: &[f64],
+        total_moles: f64,
+        phase: Phase,
+    ) -> Result<MultiparameterIdealMixtureTotalState> {
+        let nc = self.components.len();
+        let mole_fractions: Vec<f64> = moles.iter().map(|&n| n / total_moles).collect();
+
+        let mut comp_v = Vec::with_capacity(nc);
+        let mut comp_vt = Vec::with_capacity(nc);
+        let mut comp_vp = Vec::with_capacity(nc);
+        let mut comp_z = Vec::with_capacity(nc);
+        let mut comp_zt = Vec::with_capacity(nc);
+        let mut comp_zp = Vec::with_capacity(nc);
+        let mut comp_h_res = Vec::with_capacity(nc);
+        let mut comp_ht_res = Vec::with_capacity(nc);
+        let mut comp_hp_res = Vec::with_capacity(nc);
+        let mut comp_s_res = Vec::with_capacity(nc);
+        let mut comp_st_res = Vec::with_capacity(nc);
+        let mut comp_sp_res = Vec::with_capacity(nc);
+        let mut comp_g_res = Vec::with_capacity(nc);
+        let mut comp_gt_res = Vec::with_capacity(nc);
+        let mut comp_gp_res = Vec::with_capacity(nc);
+        let mut comp_h_tot = Vec::with_capacity(nc);
+        let mut comp_ht_tot = Vec::with_capacity(nc);
+        let mut comp_hp_tot = Vec::with_capacity(nc);
+        let mut comp_s_pure = Vec::with_capacity(nc);
+        let mut comp_st_tot = Vec::with_capacity(nc);
+        let mut comp_sp_tot = Vec::with_capacity(nc);
+        let mut comp_g_pure = Vec::with_capacity(nc);
+        let mut lnphi = Vec::with_capacity(nc);
+        let mut lnphi_t = Vec::with_capacity(nc);
+        let mut lnphi_p = Vec::with_capacity(nc);
+
+        for model in &self.components {
+            let rgas = model.gas_constant();
+            let prep = model.prepare(temperature)?;
+            let volume = prep.volume(pressure, phase)?;
+            let res = prep.residual_jet(volume)?;
+            let id = prep.ideal_jet(volume)?;
+            let p_val = rgas * temperature / volume * (1. + res.d_delta);
+            let p_t = pressure / temperature - rgas * res.d_deltatau / volume;
+            let p_v = -rgas * temperature / (volume * volume)
+                * (1. + 2. * res.d_delta + res.d_deltadelta);
+            let z = pressure * volume / (rgas * temperature);
+            let closure_tolerance =
+                2e-8 * pressure + 512. * f64::EPSILON * rgas * temperature / volume;
+            if !volume.is_finite()
+                || volume <= 0.
+                || !p_v.is_finite()
+                || p_v >= 0.
+                || !p_val.is_finite()
+                || (p_val - pressure).abs() > closure_tolerance
+                || !z.is_finite()
+                || z <= 0.
+            {
+                return Err(Error::NotConverged(
+                    "multiparameter ideal-mixture component root is not stable and pressure-closing",
+                ));
+            }
+            let v_t = -p_t / p_v;
+            let v_p = 1. / p_v;
+            let z_t = z * (v_t / volume - 1. / temperature);
+            let z_p = z * (1. / pressure + v_p / volume);
+
+            let h_r = rgas * temperature * res.d_tau + pressure * volume - rgas * temperature;
+            let ht_r = temperature * v_t * p_t - rgas * (res.d_tautau + 1.);
+            let hp_r = volume - temperature * v_t;
+            let s_r = rgas * (res.d_tau - res.alpha + z.ln());
+            let st_r = ht_r / temperature;
+            let sp_r = -v_t + rgas / pressure;
+            let g_r = rgas * temperature * (res.alpha + z - 1. - z.ln());
+            let gt_r = -s_r;
+            let gp_r = volume - rgas * temperature / pressure;
+
+            // Ideal pure-component properties at (T, P):
+            // ideal_jet(v) has alpha0(T, v) = alpha0(T, v_id) - ln(Z),
+            // so s_id(T, P) = R * (d_tau - alpha0(T, v) - ln(Z)), and
+            // s_tot = s_id + s_res = R * ((id.d_tau + res.d_tau) - (id.alpha + res.alpha)).
+            let h_id = rgas * temperature * (1. + id.d_tau);
+            let cp_id = rgas * (1. - id.d_tautau);
+            let s_id = rgas * (id.d_tau - id.alpha - z.ln());
+
+            let h_tot = h_id + h_r;
+            let ht_tot = cp_id + ht_r;
+            let hp_tot = hp_r;
+            let s_pure = s_id + s_r;
+            let st_tot = cp_id / temperature + st_r;
+            let sp_tot = -v_t;
+            let g_pure = h_tot - temperature * s_pure;
+
+            let lp = res.alpha + res.d_delta - z.ln();
+            let lp_t = -h_r / (rgas * temperature * temperature);
+            let lp_p = volume / (rgas * temperature) - 1. / pressure;
+
+            comp_v.push(volume);
+            comp_vt.push(v_t);
+            comp_vp.push(v_p);
+            comp_z.push(z);
+            comp_zt.push(z_t);
+            comp_zp.push(z_p);
+            comp_h_res.push(h_r);
+            comp_ht_res.push(ht_r);
+            comp_hp_res.push(hp_r);
+            comp_s_res.push(s_r);
+            comp_st_res.push(st_r);
+            comp_sp_res.push(sp_r);
+            comp_g_res.push(g_r);
+            comp_gt_res.push(gt_r);
+            comp_gp_res.push(gp_r);
+            comp_h_tot.push(h_tot);
+            comp_ht_tot.push(ht_tot);
+            comp_hp_tot.push(hp_tot);
+            comp_s_pure.push(s_pure);
+            comp_st_tot.push(st_tot);
+            comp_sp_tot.push(sp_tot);
+            comp_g_pure.push(g_pure);
+            lnphi.push(lp);
+            lnphi_t.push(lp_t);
+            lnphi_p.push(lp_p);
+        }
+
+        let dot_n = |vals: &[f64]| -> f64 { vals.iter().zip(moles).map(|(v, n)| v * n).sum() };
+        let dot_x =
+            |vals: &[f64]| -> f64 { vals.iter().zip(&mole_fractions).map(|(v, x)| v * x).sum() };
+
+        let volume = dot_n(&comp_v);
+        let volume_dt = dot_n(&comp_vt);
+        let volume_dp = dot_n(&comp_vp);
+
+        let compressibility_factor = dot_x(&comp_z);
+        let compressibility_factor_dt = dot_x(&comp_zt);
+        let compressibility_factor_dp = dot_x(&comp_zp);
+        let compressibility_factor_dn: Vec<f64> = comp_z
+            .iter()
+            .map(|&zi| (zi - compressibility_factor) / total_moles)
+            .collect();
+
+        let residual_enthalpy = dot_n(&comp_h_res);
+        let residual_enthalpy_dt = dot_n(&comp_ht_res);
+        let residual_enthalpy_dp = dot_n(&comp_hp_res);
+        let residual_entropy = dot_n(&comp_s_res);
+        let residual_entropy_dt = dot_n(&comp_st_res);
+        let residual_entropy_dp = dot_n(&comp_sp_res);
+        let residual_gibbs_energy = dot_n(&comp_g_res);
+        let residual_gibbs_energy_dt = dot_n(&comp_gt_res);
+        let residual_gibbs_energy_dp = dot_n(&comp_gp_res);
+
+        let enthalpy = dot_n(&comp_h_tot);
+        let enthalpy_dt = dot_n(&comp_ht_tot);
+        let enthalpy_dp = dot_n(&comp_hp_tot);
+
+        // Ideal entropy of mixing: -R * sum_{x_i > 0} n_i ln(x_i).
+        let mut s_mix = 0.0;
+        let mut entropy_dn = Vec::with_capacity(nc);
+        let mut chemical_potentials = Vec::with_capacity(nc);
+        for i in 0..nc {
+            let xi = mole_fractions[i];
+            let ln_xi = if xi <= LOG_CUTOFF {
+                LOG_CUTOFF.ln()
+            } else {
+                xi.ln()
+            };
+            if xi > 0.0 {
+                s_mix -= R * moles[i] * xi.ln();
+            }
+            let s_dn_i = comp_s_pure[i] - R * ln_xi;
+            entropy_dn.push(s_dn_i);
+            chemical_potentials.push(comp_g_pure[i] + R * temperature * ln_xi);
+        }
+        let entropy = dot_n(&comp_s_pure) + s_mix;
+        let entropy_dt = dot_n(&comp_st_tot);
+        let entropy_dp = dot_n(&comp_sp_tot);
+
+        let gibbs_energy = enthalpy - temperature * entropy;
+        let gibbs_energy_dt = -entropy;
+        let gibbs_energy_dp = volume;
+
+        let internal_energy = enthalpy - pressure * volume;
+        let helmholtz_energy = gibbs_energy - pressure * volume;
+        let heat_capacity_p = enthalpy_dt;
+        let heat_capacity_v = if volume_dp < 0.0 && volume_dp.is_finite() {
+            heat_capacity_p + temperature * volume_dt * volume_dt / volume_dp
+        } else {
+            f64::NAN
+        };
+        let total_mass: f64 = self
+            .components
+            .iter()
+            .zip(moles)
+            .map(|(c, &n)| n * c.molar_mass())
+            .sum();
+        let speed_of_sound = if heat_capacity_p > 0.0
+            && heat_capacity_v > 0.0
+            && volume_dp < 0.0
+            && total_mass > 0.0
+        {
+            let c2 =
+                -volume * volume * heat_capacity_p / (total_mass * heat_capacity_v * volume_dp);
+            (c2.is_finite() && c2 > 0.0).then_some(c2.sqrt())
+        } else {
+            None
+        };
+
+        let mut chemical_potentials_dn = vec![0.0; nc * nc];
+        let rt = R * temperature;
+        for i in 0..nc {
+            let ni = moles[i].max(LOG_CUTOFF * total_moles);
+            for j in 0..nc {
+                let mut d = -rt / total_moles;
+                if i == j {
+                    d += rt / ni;
+                }
+                chemical_potentials_dn[i * nc + j] = d;
+            }
+        }
+
+        let output = MultiparameterIdealMixtureTotalState {
+            temperature,
+            pressure,
+            phase_found: phase,
+            total_moles,
+            moles: moles.to_vec(),
+            mole_fractions,
+            component_volumes: comp_v.clone(),
+            component_compressibility_factors: comp_z,
+            volume,
+            volume_dt,
+            volume_dp,
+            volume_dn: comp_v,
+            compressibility_factor,
+            compressibility_factor_dt,
+            compressibility_factor_dp,
+            compressibility_factor_dn,
+            enthalpy,
+            enthalpy_dt,
+            enthalpy_dp,
+            enthalpy_dn: comp_h_tot,
+            residual_enthalpy,
+            residual_enthalpy_dt,
+            residual_enthalpy_dp,
+            residual_enthalpy_dn: comp_h_res,
+            entropy,
+            entropy_dt,
+            entropy_dp,
+            entropy_dn,
+            residual_entropy,
+            residual_entropy_dt,
+            residual_entropy_dp,
+            residual_entropy_dn: comp_s_res,
+            gibbs_energy,
+            gibbs_energy_dt,
+            gibbs_energy_dp,
+            chemical_potentials,
+            residual_gibbs_energy,
+            residual_gibbs_energy_dt,
+            residual_gibbs_energy_dp,
+            residual_gibbs_energy_dn: comp_g_res,
+            internal_energy,
+            helmholtz_energy,
+            heat_capacity_p,
+            heat_capacity_v,
+            speed_of_sound,
+            ln_fugacity_coefficients: lnphi,
+            ln_fugacity_coefficients_dt: lnphi_t,
+            ln_fugacity_coefficients_dp: lnphi_p,
+            ln_fugacity_coefficients_dn: vec![0.0; nc * nc],
+            chemical_potentials_dn,
+        };
+        let scalars = [
+            output.volume,
+            output.volume_dt,
+            output.volume_dp,
+            output.compressibility_factor,
+            output.compressibility_factor_dt,
+            output.compressibility_factor_dp,
+            output.enthalpy,
+            output.enthalpy_dt,
+            output.enthalpy_dp,
+            output.entropy,
+            output.entropy_dt,
+            output.entropy_dp,
+            output.gibbs_energy,
+            output.gibbs_energy_dt,
+            output.gibbs_energy_dp,
+            output.internal_energy,
+            output.helmholtz_energy,
+            output.heat_capacity_p,
+            output.heat_capacity_v,
+        ];
+        if scalars.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidInput(
+                "non-finite total ideal-mixture property",
+            ));
+        }
+        Ok(output)
+    }
+
+    /// Extensive reduced ideal-gas Helmholtz energy `F^id(T, V, n) = sum_i n_i alpha_{0,i}(T, n_i / V)`
+    /// using each constituent's own NIST multiparameter ideal-gas correlation and
+    /// active reference state.
+    ///
+    /// Zero-mole entries contribute zero to `F, F_T, F_V, F_TT, F_TV, F_VV` and
+    /// use [`LOG_CUTOFF`] for `F_n`, `F_Tn`, `F_Vn`, and `F_nn(i, i)` to match
+    /// `ideal::Sideal_Vn`.
+    pub fn ideal_helmholtz_tv(
+        &self,
+        temperature: f64,
+        volume: f64,
+        moles: &[f64],
+    ) -> Result<HelmholtzDerivatives> {
+        positive(temperature, "temperature")?;
+        positive(volume, "volume")?;
+        let nc = self.components.len();
+        if moles.len() != nc || moles.iter().any(|&ni| !ni.is_finite() || ni < 0.0) {
+            return Err(Error::InvalidInput(
+                "finite nonnegative mole numbers matching components required",
+            ));
+        }
+        positive(moles.iter().sum(), "total moles")?;
+        let mut out = HelmholtzDerivatives::zeros(nc);
+        for (i, comp) in self.components.iter().enumerate() {
+            let prep = comp.prepare(temperature)?;
+            if moles[i] > 0.0 {
+                let h = prep.ideal_helmholtz(volume, moles[i])?;
+                out.f += h.value;
+                out.f_t += h.dt;
+                out.f_v += h.dv;
+                out.f_n[i] = h.dn;
+                out.f_tt += h.dtt;
+                out.f_tv += h.dtv;
+                out.f_tn[i] = h.dtn;
+                out.f_vv += h.dvv;
+                out.f_vn[i] = h.dvn;
+                out.f_nn[i * nc + i] = h.dnn;
+            } else {
+                // Zero-mole limit matching ideal_eos::sideal_vn LOG_CUTOFF convention.
+                let h = prep.ideal_helmholtz(volume, LOG_CUTOFF)?;
+                out.f_n[i] = h.dn;
+                out.f_tn[i] = h.dtn;
+                out.f_vn[i] = h.dvn;
+                out.f_nn[i * nc + i] = h.dnn;
+            }
+        }
+        if !out.all_finite() {
+            return Err(Error::InvalidInput(
+                "non-finite multiparameter ideal-mixture Helmholtz derivatives",
+            ));
+        }
+        Ok(out)
     }
 }

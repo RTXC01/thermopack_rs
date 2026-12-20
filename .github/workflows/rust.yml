@@ -49,6 +49,8 @@ jobs:
       - run: python -O tools/rust_port/validate_hydrates_solids_vls.py --self-test
       - run: python tools/rust_port/validate_thermo_model_engine.py --self-test
       - run: python -O tools/rust_port/validate_thermo_model_engine.py --self-test
+      - run: python tools/rust_port/validate_residual_eos_completion.py --self-test
+      - run: python -O tools/rust_port/validate_residual_eos_completion.py --self-test
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
       - run: cargo test --release --tests
@@ -193,4 +195,5 @@ jobs:
       - run: python tools/rust_port/validate_cpa_cubic_tuning.py --compiler /usr/bin/gfortran-13
       - run: python tools/rust_port/validate_hydrates_solids_vls.py --compiler /usr/bin/gfortran-13
       - run: python tools/rust_port/validate_thermo_model_engine.py --compiler /usr/bin/gfortran-13
+      - run: python tools/rust_port/validate_residual_eos_completion.py --compiler /usr/bin/gfortran-13
       - run: python tools/rust_port/verify_fixtures.py

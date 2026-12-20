@@ -767,6 +767,182 @@ impl Scalar for Dual1Dd {
     }
 }
 
+/// Univariate third-order Taylor jet `f(x + h) = c[0] + c[1] h + c[2] h^2 + c[3] h^3`.
+#[derive(Debug, Clone, Copy)]
+struct Jet3([f64; 4]);
+
+impl Add for Jet3 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] + rhs.0[0],
+            self.0[1] + rhs.0[1],
+            self.0[2] + rhs.0[2],
+            self.0[3] + rhs.0[3],
+        ])
+    }
+}
+
+impl AddAssign for Jet3 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.0[0] += rhs.0[0];
+        self.0[1] += rhs.0[1];
+        self.0[2] += rhs.0[2];
+        self.0[3] += rhs.0[3];
+    }
+}
+
+impl Sub for Jet3 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] - rhs.0[0],
+            self.0[1] - rhs.0[1],
+            self.0[2] - rhs.0[2],
+            self.0[3] - rhs.0[3],
+        ])
+    }
+}
+
+impl SubAssign for Jet3 {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0[0] -= rhs.0[0];
+        self.0[1] -= rhs.0[1];
+        self.0[2] -= rhs.0[2];
+        self.0[3] -= rhs.0[3];
+    }
+}
+
+impl Neg for Jet3 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self([-self.0[0], -self.0[1], -self.0[2], -self.0[3]])
+    }
+}
+
+impl Mul for Jet3 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        let [a0, a1, a2, a3] = self.0;
+        let [b0, b1, b2, b3] = rhs.0;
+        Self([
+            a0 * b0,
+            a0 * b1 + a1 * b0,
+            a0 * b2 + a1 * b1 + a2 * b0,
+            a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0,
+        ])
+    }
+}
+
+impl Div for Jet3 {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        let [a0, a1, a2, a3] = self.0;
+        let [b0, b1, b2, b3] = rhs.0;
+        let inv = 1.0 / b0;
+        let r0 = a0 * inv;
+        let r1 = (a1 - b1 * r0) * inv;
+        let r2 = (a2 - b1 * r1 - b2 * r0) * inv;
+        let r3 = (a3 - b1 * r2 - b2 * r1 - b3 * r0) * inv;
+        Self([r0, r1, r2, r3])
+    }
+}
+
+impl Scalar for Jet3 {
+    #[inline(always)]
+    fn real(v: f64) -> Self {
+        Self([v, 0.0, 0.0, 0.0])
+    }
+    #[inline(always)]
+    fn seed(v: f64, d1: bool, d2: bool) -> Self {
+        Self([v, if d1 || d2 { 1.0 } else { 0.0 }, 0.0, 0.0])
+    }
+    #[inline(always)]
+    fn val(self) -> f64 {
+        self.0[0]
+    }
+    #[inline(always)]
+    fn add_f(self, rhs: f64) -> Self {
+        Self([self.0[0] + rhs, self.0[1], self.0[2], self.0[3]])
+    }
+    #[inline(always)]
+    fn mul_f(self, rhs: f64) -> Self {
+        Self([
+            self.0[0] * rhs,
+            self.0[1] * rhs,
+            self.0[2] * rhs,
+            self.0[3] * rhs,
+        ])
+    }
+    #[inline(always)]
+    fn sub_from_f(lhs: f64, rhs: Self) -> Self {
+        Self([lhs - rhs.0[0], -rhs.0[1], -rhs.0[2], -rhs.0[3]])
+    }
+    #[inline(always)]
+    fn div_from_f(lhs: f64, rhs: Self) -> Self {
+        Self::real(lhs) / rhs
+    }
+    #[inline(always)]
+    fn pow2(self) -> Self {
+        self * self
+    }
+    #[inline(always)]
+    fn pow3(self) -> Self {
+        self * self * self
+    }
+    #[inline(always)]
+    fn pow4(self) -> Self {
+        let s2 = self * self;
+        s2 * s2
+    }
+    #[inline(always)]
+    fn pow7(self) -> Self {
+        let s2 = self * self;
+        let s4 = s2 * s2;
+        s4 * s2 * self
+    }
+    #[inline(always)]
+    fn pow_real(self, exp: f64) -> Self {
+        let [a0, a1, a2, a3] = self.0;
+        let r0 = a0.powf(exp);
+        if a0 == 0.0 {
+            return Self([r0, 0.0, 0.0, 0.0]);
+        }
+        let inv = 1.0 / a0;
+        let r1 = exp * r0 * a1 * inv;
+        let r2 = (exp * (2.0 * a2 * r0 + a1 * r1) - a1 * r1) * 0.5 * inv;
+        let r3 = (exp * (3.0 * a3 * r0 + 2.0 * a2 * r1 + a1 * r2) - (2.0 * a1 * r2 + a2 * r1))
+            * (inv / 3.0);
+        Self([r0, r1, r2, r3])
+    }
+    #[inline(always)]
+    fn exp(self) -> Self {
+        let [a0, a1, a2, a3] = self.0;
+        let r0 = a0.exp();
+        let r1 = r0 * a1;
+        let r2 = (2.0 * a2 * r0 + a1 * r1) * 0.5;
+        let r3 = (3.0 * a3 * r0 + 2.0 * a2 * r1 + a1 * r2) / 3.0;
+        Self([r0, r1, r2, r3])
+    }
+    #[inline(always)]
+    fn ln(self) -> Self {
+        let [a0, a1, a2, a3] = self.0;
+        let inv = 1.0 / a0;
+        let r0 = a0.ln();
+        let r1 = a1 * inv;
+        let r2 = (2.0 * a2 - a1 * r1) * 0.5 * inv;
+        let r3 = (3.0 * a3 - 2.0 * a1 * r2 - a2 * r1) * (inv / 3.0);
+        Self([r0, r1, r2, r3])
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EvalMode {
     Total,
@@ -813,6 +989,18 @@ impl PreparedSaftVrMie<'_> {
             .kernel_typed::<Dual1Dd>(rho_value, Some(1), None, EvalMode::Total)?
             .total
             .f1)
+    }
+
+    #[inline]
+    pub(super) fn eval_volume_third(&self, rho_value: f64) -> Result<f64> {
+        let jet = self
+            .kernel_typed::<Jet3>(rho_value, Some(1), Some(1), EvalMode::Total)?
+            .total;
+        let f_vvv = 6.0 * jet.0[3];
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite SAFT-VR Mie nonassoc F_VVV"));
+        }
+        Ok(f_vvv)
     }
 
     fn kernel_typed<T: Scalar>(

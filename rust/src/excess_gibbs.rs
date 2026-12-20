@@ -139,11 +139,13 @@ pub fn excess_gibbs_limit(kind: crate::cubic::CubicKind, limit: GeLimit) -> f64 
                 let s2 = std::f64::consts::SQRT_2;
                 -(s2 - 1.0).ln() / s2
             }
+            CubicKind::SchmidtWenzel | CubicKind::PatelTeja => f64::NAN,
         },
         GeLimit::Zero => match kind {
             CubicKind::VanDerWaals => 0.55,
             CubicKind::SoaveRedlichKwong | CubicKind::RedlichKwong => 0.593,
             CubicKind::PengRobinson => 0.53087,
+            CubicKind::SchmidtWenzel | CubicKind::PatelTeja => f64::NAN,
         },
     }
 }

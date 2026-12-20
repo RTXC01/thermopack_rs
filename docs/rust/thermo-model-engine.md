@@ -153,15 +153,31 @@ ThermoPack's `eosdata.f90`, `eos_container.f90`, `eos_parameters.f90`,
 
 ## Explicit Boundaries & Later-Milestone Dependencies
 
-- **Roadmap PR 8 (Residual family completion)** — returns `Error::Unsupported`:
-  - 3-parameter `SW` (Schmidt–Wensel) and `PT` (Patel–Teja) cubics.
-  - `LJ-UV` perturbation EOS (`init_lj("UV")`).
-  - `MultiparameterIdealMixture` (`NIST_MEOS_MIX`) total calorics, complete mole
-    derivatives, and TV Helmholtz interface.
+- **Roadmap PR 8 (Residual family completion)** — completed in PR 8 (see
+  [residual-eos-completion.md](residual-eos-completion.md)), with explicit
+  upstream boundaries preserved:
+  - 3-parameter `SW` (Schmidt–Wensel) and `PT` (Patel–Teja) cubics: **completed**
+    (TP/TV/pseudo/`F_VVV`/`redefine_critical_parameters`; non-VdW mixing and
+    variable beta remain `Error::Unsupported`).
+  - `LJ-UV` perturbation EOS (`init_lj("UV")`): **fail-closed `Error::Unsupported`**
+    (objectively undefined in pinned Fortran `d68c794`, which aborts with
+    `"unknown eos"`).
+  - `MultiparameterIdealMixture` (`NIST_MEOS_MIX`) total calorics, complete
+    unconstrained mole derivatives, and TV ideal-Helmholtz dispatch
+    (`fideal_ne_tv`): **completed** (`fres_ne_tv` / `fres_vvv_tv` remain
+    `Error::Unsupported`, matching upstream `TV_CalcFres`).
   - Non-`"DEFAULT"` multiparameter reference states (`IIR`, `NBP`, `ASHRAE`,
-    `IDGAS`, `TRIPLE_POINT`).
-  - Legacy MBWR fits lacking `compdb` metadata for default density initialization.
-  - `F_VVV` (`fres_vvv_tv`) for non-cubic, non-ideal EOS families.
+    `IDGAS`, `TRIPLE_POINT`): **completed** on `Multiparameter`,
+    `MultiparameterIdealMixture`, and `ThermoModel::init_multiparameter`.
+  - Legacy MBWR fits lacking `compdb` metadata: **explicitly classified** via
+    `MbwrMetadataStatus` across all 65 fits (`F2` stored critical + explicit
+    acentric factor; 16 `ComponentDataOnly`; 16 `CoefficientsOnly` failing
+    closed without synthetic defaults).
+  - Analytic `F_VVV` (`fres_vvv_tv` and `pressure_tv().d2p_dv2`): **completed**
+    across all 13 TV-capable EOS families (`Cubic`, `Ideal`, `Cpa`, `PcSaft`,
+    `SaftVrMie`, `ExtCsp`, `Multiparameter`, `Mbwr`, `Pets`, `LjsBh`,
+    `LjsWca`, `LjsUv`, `LjsUf`); TP-only `LeeKesler` and
+    `MultiparameterIdealMixture` preserve `Error::Unsupported`.
 - **Roadmap PR 9 (Generic flashes)** — not moved here:
   - Generic multi-model `TP`, `PH`, `PS`, `UV`, `SV`, and `mu-T` flashes over
     `ThermoModel` (currently model-specific flashes live on `Cubic`, `Multiparameter`,

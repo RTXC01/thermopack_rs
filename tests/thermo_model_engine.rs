@@ -2446,41 +2446,63 @@ fn apparent_composition_through_thermo_model() {
 
 #[test]
 fn typed_errors_and_pr8_boundaries() {
-    // PR 8: SW and PT cubics return Error::Unsupported
-    assert!(matches!(
-        ThermoModel::init_cubic("C1,CO2", "SW", CubicInitOptions::default()),
-        Err(Error::Unsupported(_)) | Err(Error::UnsupportedDetail(_))
-    ));
-    assert!(matches!(
-        ThermoModel::init_cubic("C1,CO2", "PT", CubicInitOptions::default()),
-        Err(Error::Unsupported(_)) | Err(Error::UnsupportedDetail(_))
-    ));
+    // PR 8: SW and PT three-parameter cubics are implemented and evaluate cleanly.
+    let sw = ThermoModel::init_cubic("C1,CO2", "SW", CubicInitOptions::default()).unwrap();
+    let pt = ThermoModel::init_cubic("C1,CO2", "PT", CubicInitOptions::default()).unwrap();
+    assert!(
+        sw.volume_tp_value(300.0, 5.0e6, &[0.5, 0.5], Phase::Vapor)
+            .unwrap()
+            > 0.0
+    );
+    assert!(
+        pt.volume_tp_value(300.0, 5.0e6, &[0.5, 0.5], Phase::Vapor)
+            .unwrap()
+            > 0.0
+    );
 
-    // PR 8: LJ-UV returns Error::Unsupported
+    // LJ-UV is objectively undefined in pinned Fortran d68c794 (stops with "unknown eos"):
+    // preserve the fail-closed Error::Unsupported boundary.
     assert!(matches!(
         ThermoModel::init_lj(Some("UV"), None),
         Err(Error::Unsupported(_)) | Err(Error::UnsupportedDetail(_))
     ));
 
-    // PR 8: Non-DEFAULT MEOS reference states return Error::Unsupported
+    // PR 8: Non-DEFAULT MEOS reference states are implemented on NIST_MEOS.
     for ref_state in ["IIR", "NBP", "ASHRAE", "IDGAS", "TRIPLE_POINT"] {
-        assert!(matches!(
-            ThermoModel::init_multiparameter("C3", "NIST_MEOS", ref_state),
-            Err(Error::Unsupported(_))
-        ));
+        let model = ThermoModel::init_multiparameter("C3", "NIST_MEOS", ref_state).unwrap();
+        assert!(
+            model
+                .enthalpy(330.0, 5.0e5, &[1.0], Phase::Vapor, false)
+                .unwrap()
+                .value
+                .is_finite()
+        );
     }
 
-    // PR 8: MultiparameterIdealMixture TV Helmholtz & total calorics return Error::Unsupported
+    // PR 8: MultiparameterIdealMixture keeps Error::Unsupported on TV residual Helmholtz
+    // (matching single_phase.f90:707) while supporting total calorics and TV ideal Helmholtz.
     let mix = ThermoModel::init_multiparameter("C3,R134A", "NIST_MEOS_MIX", "DEFAULT").unwrap();
     assert!(matches!(
         mix.fres_tv(330.0, 4.0e-3, &[0.5, 0.5]),
         Err(Error::Unsupported(_))
     ));
     assert!(matches!(
-        mix.enthalpy(330.0, 5.0e5, &[0.5, 0.5], Phase::Vapor, false),
+        mix.fres_vvv_tv(330.0, 4.0e-3, &[0.5, 0.5]),
         Err(Error::Unsupported(_))
     ));
-    // Residual enthalpy/entropy and volume work cleanly!
+    assert!(
+        mix.fideal_ne_tv(330.0, 4.0e-3, &[0.5, 0.5])
+            .unwrap()
+            .f
+            .is_finite()
+    );
+    assert!(
+        mix.enthalpy(330.0, 5.0e5, &[0.5, 0.5], Phase::Vapor, false)
+            .unwrap()
+            .value
+            .is_finite()
+    );
+    // Residual enthalpy/entropy and volume continue to work cleanly.
     assert!(
         mix.enthalpy(330.0, 5.0e5, &[0.5, 0.5], Phase::Vapor, true)
             .is_ok()

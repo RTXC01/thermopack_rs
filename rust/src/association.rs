@@ -591,6 +591,22 @@ pub struct AssocRdfSecond {
     pub covol_tt: f64,
 }
 
+/// Contact radial distribution function and its first through third volume
+/// derivatives at fixed `(T, n)` (unit total moles) for `F_VVV`.
+#[derive(Debug, Clone, Copy)]
+pub struct AssocRdfVolumeThird {
+    /// Pair association covolume `covol_{ij}(T)` (`[m^3/mol]`), independent of `V`.
+    pub covol: f64,
+    /// Contact RDF `g_{ij}`.
+    pub g: f64,
+    /// `(dg_{ij} / dV)_{T,n}` (`[1/m^3]`).
+    pub g_v: f64,
+    /// `(d^2 g_{ij} / dV^2)_{T,n}` (`[1/m^6]`).
+    pub g_vv: f64,
+    /// `(d^3 g_{ij} / dV^3)_{T,n}` (`[1/m^9]`).
+    pub g_vvv: f64,
+}
+
 /// EOS-specific provider of contact radial distribution function `g_{ij}(T, V, n)`
 /// and association covolume `covol_{ij}(T)` (`[m^3/mol]`) for the shared
 /// association engine.
@@ -608,6 +624,13 @@ pub trait AssociationRdfProvider {
 
     /// Full first- and second-derivative contact RDF and binary covolume at `(T, V, n)`.
     fn rdf_second(&self, i: usize, j: usize) -> Result<AssocRdfSecond>;
+
+    /// First through third volume derivatives of contact RDF at fixed `(T, n)`.
+    fn rdf_volume_third(&self, _i: usize, _j: usize) -> Result<AssocRdfVolumeThird> {
+        Err(Error::Unsupported(
+            "third volume derivative of association RDF is not implemented",
+        ))
+    }
 }
 
 /// First-derivative association reduced residual Helmholtz bundle (`F = A_assoc / (R T)`).
@@ -1755,6 +1778,218 @@ pub fn assoc_helmholtz_pressure_jet(
         ));
     }
     Ok(out)
+}
+
+/// Exact third volume derivative `F_assoc_VVV = d^3(A_assoc / (R T)) / dV^3`
+/// (`[mol / m^9]`) via the third-order envelope theorem on the Michelsen-Hendriks
+/// stationary functional `Q(V, X)`.
+///
+/// `provider` must correspond to unit total moles `(v_u = V / N, x = n / N)`.
+pub fn assoc_fres_vvv(
+    assoc: &AssociationParams,
+    provider: &dyn AssociationRdfProvider,
+    t: f64,
+    v: f64,
+    n: &[f64],
+) -> Result<f64> {
+    let sumn = validate_state(t, v, n, assoc.num_components)?;
+    if !assoc.has_sites() {
+        return Ok(0.0);
+    }
+    let v_u = v / sumn;
+    let x_mol: Vec<f64> = n.iter().map(|&ni| ni / sumn).collect();
+    let ns = assoc.num_sites;
+    let nc = assoc.num_components;
+    let rt = crate::R * t;
+    let pair_dep = provider.pair_dependent();
+    let shared_r = if pair_dep {
+        None
+    } else {
+        Some(provider.rdf_volume_third(0, 0)?)
+    };
+
+    let mut delta = vec![0.0; ns * ns];
+    let mut delta_v = vec![0.0; ns * ns];
+    let mut delta_vv = vec![0.0; ns * ns];
+    let mut delta_vvv = vec![0.0; ns * ns];
+
+    for ic in 0..nc {
+        let Some((k1, k2)) = assoc.comp_vs_sites[ic] else {
+            continue;
+        };
+        for jc in ic..nc {
+            let Some((l1, l2)) = assoc.comp_vs_sites[jc] else {
+                continue;
+            };
+            if assoc.delta_comb_rule == DeltaCombRule::Elliot && ic != jc {
+                continue;
+            }
+            let r = if pair_dep {
+                provider.rdf_volume_third(ic, jc)?
+            } else {
+                let mut s = shared_r.unwrap();
+                s.covol = provider.rdf_volume_third(ic, jc)?.covol;
+                s
+            };
+            for k in k1..=k2 {
+                for l in l1..=l2 {
+                    let kl = k * ns + l;
+                    let lk = l * ns + k;
+                    let beta = assoc.beta_kl[kl];
+                    if beta <= 0.0 {
+                        continue;
+                    }
+                    let eps = assoc.eps_kl[kl];
+                    let expo_m1 = if eps > 0.0 { (eps / rt).exp_m1() } else { 0.0 };
+                    let h = beta * r.covol * expo_m1;
+                    let d = r.g * h;
+                    let dv = r.g_v * h;
+                    let dvv = r.g_vv * h;
+                    let dvvv = r.g_vvv * h;
+                    if ![d, dv, dvv, dvvv].iter().all(|val| val.is_finite()) {
+                        return Err(Error::InvalidInput("non-finite association Delta F_VVV"));
+                    }
+                    delta[kl] = d;
+                    delta[lk] = d;
+                    delta_v[kl] = dv;
+                    delta_v[lk] = dv;
+                    delta_vv[kl] = dvv;
+                    delta_vv[lk] = dvv;
+                    delta_vvv[kl] = dvvv;
+                    delta_vvv[lk] = dvvv;
+                }
+            }
+        }
+    }
+
+    if assoc.delta_comb_rule == DeltaCombRule::Elliot {
+        for ic in 0..nc {
+            let Some((k1, k2)) = assoc.comp_vs_sites[ic] else {
+                continue;
+            };
+            for jc in (ic + 1)..nc {
+                let Some((l1, l2)) = assoc.comp_vs_sites[jc] else {
+                    continue;
+                };
+                if assoc.beta_kl[k1 * ns + k2] == 0.0 || assoc.beta_kl[l1 * ns + l2] == 0.0 {
+                    return Err(Error::Unsupported(
+                        "Elliot combining rule requires nonzero self-association beta",
+                    ));
+                }
+                let ka = k1 * ns + k2;
+                let lb = l1 * ns + l2;
+                let (a0, a1, a2, a3) = (delta[ka], delta_v[ka], delta_vv[ka], delta_vvv[ka]);
+                let (b0, b1, b2, b3) = (delta[lb], delta_v[lb], delta_vv[lb], delta_vvv[lb]);
+                if a0 < 0.0 || b0 < 0.0 {
+                    return Err(Error::InvalidInput("negative Delta in Elliot rule"));
+                }
+                let p0 = a0 * b0;
+                let d0 = p0.sqrt();
+                let (d1, d2, d3) = if d0 == 0.0 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    let p1 = a1 * b0 + a0 * b1;
+                    let p2 = a2 * b0 + 2.0 * a1 * b1 + a0 * b2;
+                    let p3 = a3 * b0 + 3.0 * a2 * b1 + 3.0 * a1 * b2 + a0 * b3;
+                    let inv2d = 0.5 / d0;
+                    let d1 = p1 * inv2d;
+                    let d2 = (p2 - 2.0 * d1 * d1) * inv2d;
+                    let d3 = (p3 - 6.0 * d1 * d2) * inv2d;
+                    (d1, d2, d3)
+                };
+                if ![d0, d1, d2, d3].iter().all(|val| val.is_finite()) {
+                    return Err(Error::InvalidInput("non-finite Elliot Delta F_VVV"));
+                }
+                for k in k1..=k2 {
+                    for l in l1..=l2 {
+                        let kl = k * ns + l;
+                        let lk = l * ns + k;
+                        if assoc.beta_kl[kl] <= 0.0 {
+                            continue;
+                        }
+                        delta[kl] = d0;
+                        delta[lk] = d0;
+                        delta_v[kl] = d1;
+                        delta_v[lk] = d1;
+                        delta_vv[kl] = d2;
+                        delta_vv[lk] = d2;
+                        delta_vvv[kl] = d3;
+                        delta_vvv[lk] = d3;
+                    }
+                }
+            }
+        }
+    }
+
+    let x_k = solve_x_k_from_delta(assoc, v_u, &x_mol, &delta, 1e5 * f64::EPSILON)?;
+    let m_u: Vec<f64> = assoc.site_to_comp.iter().map(|&ic| x_mol[ic]).collect();
+    let inv_v = 1.0 / v_u;
+    let inv_v2 = inv_v * inv_v;
+    let inv_v3 = inv_v2 * inv_v;
+
+    // K_{kl}(V) = Delta_{kl}(V) / V and its first through third V-derivatives.
+    let mut k_v = vec![0.0; ns * ns];
+    let mut k_vv = vec![0.0; ns * ns];
+    let mut k_vvv = vec![0.0; ns * ns];
+    for idx in 0..(ns * ns) {
+        let d0 = delta[idx];
+        let d1 = delta_v[idx];
+        let d2 = delta_vv[idx];
+        let d3 = delta_vvv[idx];
+        k_v[idx] = d1 * inv_v - d0 * inv_v2;
+        k_vv[idx] = (d2 - 2.0 * d1 * inv_v + 2.0 * d0 * inv_v2) * inv_v;
+        k_vvv[idx] = (d3 - 3.0 * d2 * inv_v + 6.0 * d1 * inv_v2 - 6.0 * d0 * inv_v3) * inv_v;
+    }
+
+    let mut q_xv = vec![0.0; ns];
+    let mut q_xx = vec![0.0; ns * ns];
+    for k in 0..ns {
+        if m_u[k] == 0.0 {
+            q_xx[k * ns + k] = 1.0;
+            continue;
+        }
+        q_xx[k * ns + k] -= m_u[k] / (x_k[k] * x_k[k]);
+        for l in 0..ns {
+            let kl = k * ns + l;
+            q_xx[kl] -= m_u[k] * m_u[l] * delta[kl] * inv_v;
+            q_xv[k] -= m_u[k] * m_u[l] * x_k[l] * k_v[kl];
+        }
+    }
+
+    let mut rhs = vec![q_xv.iter().map(|&val| -val).collect::<Vec<_>>()];
+    solve_linear_multi(ns, &q_xx, &mut rhs)?;
+    let x_v = &rhs[0];
+
+    // Third-order envelope theorem:
+    // F_VVV_u = Q_VVV + 3 * Q_VVX · X_V + 3 * Q_VXX [X_V, X_V] + Q_XXX [X_V, X_V, X_V]
+    let mut q_vvv = 0.0;
+    let mut q_vvx_xv = 0.0;
+    let mut q_vxx_xvxv = 0.0;
+    let mut q_xxx_xv3 = 0.0;
+    for k in 0..ns {
+        if m_u[k] == 0.0 {
+            continue;
+        }
+        let inv_xk = 1.0 / x_k[k];
+        q_xxx_xv3 += m_u[k] * (2.0 * inv_xk * inv_xk * inv_xk) * (x_v[k] * x_v[k] * x_v[k]);
+        for l in 0..ns {
+            if m_u[l] == 0.0 {
+                continue;
+            }
+            let kl = k * ns + l;
+            let mm = m_u[k] * m_u[l];
+            q_vvv -= 0.5 * mm * k_vvv[kl] * x_k[k] * x_k[l];
+            q_vvx_xv -= mm * k_vv[kl] * x_k[k] * x_v[l];
+            q_vxx_xvxv -= mm * k_v[kl] * x_v[k] * x_v[l];
+        }
+    }
+
+    let f_vvv_u = q_vvv + 3.0 * q_vvx_xv + 3.0 * q_vxx_xvxv + q_xxx_xv3;
+    let f_vvv = f_vvv_u / (sumn * sumn);
+    if !f_vvv.is_finite() {
+        return Err(Error::InvalidInput("non-finite association F_VVV"));
+    }
+    Ok(f_vvv)
 }
 
 /// Evaluate `Q_derivatives_knowing_X` at `(T, V, n, X_k)` holding `X_k` fixed.

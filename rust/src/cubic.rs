@@ -10,6 +10,10 @@ pub enum CubicKind {
     SoaveRedlichKwong,
     RedlichKwong,
     VanDerWaals,
+    /// Schmidt–Wensel three-parameter cubic equation of state (`cbSW`).
+    SchmidtWenzel,
+    /// Patel–Teja three-parameter cubic equation of state (`cbPT`).
+    PatelTeja,
 }
 
 impl CubicKind {
@@ -19,13 +23,21 @@ impl CubicKind {
             Self::SoaveRedlichKwong => "SRK",
             Self::RedlichKwong => "RK",
             Self::VanDerWaals => "VDW",
+            Self::SchmidtWenzel => "SW",
+            Self::PatelTeja => "PT",
         }
+    }
+    /// Whether this cubic equation has composition-dependent `(m1, m2)` parameters
+    /// (`cbSW` or `cbPT`).
+    #[inline]
+    pub fn is_three_parameter(self) -> bool {
+        matches!(self, Self::SchmidtWenzel | Self::PatelTeja)
     }
     fn deltas(self) -> (f64, f64) {
         match self {
             Self::PengRobinson => (1.0 + 2.0_f64.sqrt(), 1.0 - 2.0_f64.sqrt()),
             Self::SoaveRedlichKwong | Self::RedlichKwong => (1.0, 0.0),
-            Self::VanDerWaals => (0.0, 0.0),
+            Self::VanDerWaals | Self::SchmidtWenzel | Self::PatelTeja => (0.0, 0.0),
         }
     }
 }
@@ -46,6 +58,9 @@ pub struct Cubic {
     ideal_gases: Vec<Result<crate::ideal::IdealGas>>,
     a0: Vec<f64>,
     bi: Vec<f64>,
+    /// Third pure-component cubic parameter `c_i` (`[m^3/mol]` for Patel–Teja,
+    /// `0.0` for all other cubic EOS).
+    ci: Vec<f64>,
     alpha: Vec<crate::Alpha>,
     beta: Vec<crate::Beta>,
     variable_beta: bool,
@@ -207,6 +222,46 @@ pub struct PreparedState<'a> {
     /// The second mole derivatives of the mixture coefficients of the
     /// Wong-Sandler mixing rule.
     wong_sandler: Option<crate::wong_sandler::PreparedWongSandler>,
+    /// Composition-dependent `(m1, m2)` and `C`-parameter derivatives for
+    /// three-parameter cubics (`SW` and `PT`). `None` for two-parameter cubics.
+    three_param: Option<PreparedThreeParam>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedThreeParam {
+    /// `d1 = -m2`, `d2 = -m1` matching `(v + d1*b)*(v + d2*b) = (v - m1*b)*(v - m2*b)`.
+    d1: f64,
+    d2: f64,
+    m1: f64,
+    m2: f64,
+    m1_b: f64,
+    m2_b: f64,
+    m1_c: f64,
+    m2_c: f64,
+    m1_bb: f64,
+    m2_bb: f64,
+    m1_bc: f64,
+    m2_bc: f64,
+    m1_cc: f64,
+    m2_cc: f64,
+    /// Euler contraction `sum_i x_i c_i` (`0.0` for `SW`, `c` for `PT`).
+    c_euler: f64,
+    c_i: Vec<f64>,
+    c_ij: Vec<f64>,
+}
+
+/// Complete attraction-integral partial derivatives for three-parameter cubics
+/// where `I(V, B, C) = ln((V - m2*B)/(V - m1*B)) / ((m1 - m2)*B)`.
+#[derive(Debug, Clone, Copy)]
+struct ThreeParamIntegralDerivs {
+    i_val: f64,
+    i_b: f64,
+    i_c: f64,
+    i_bb: f64,
+    i_bc: f64,
+    i_cc: f64,
+    i_veb: f64,
+    i_vec: f64,
 }
 
 impl PreparedState<'_> {
@@ -230,12 +285,12 @@ impl PreparedState<'_> {
         let t = self.temperature;
         let a = self.a * pressure / (t * R * t * R);
         let b = self.b * pressure / (t * R);
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let (m1, m2) = (-d2, -d1);
         let pp = b * (-m1 - m2 - 1.0) - 1.0;
         let qq = b * ((m1 + m2) * (b + 1.0) + b * m1 * m2) + a;
         let rr = -(b * b * b + b * b) * (m1 * m2) - a * b;
-        let (_, ob, qc) = omega_with_critical_ratio(self.model.kind);
+        let (_, ob, qc) = omega_with_critical_ratio_from_deltas(d1, d2);
         let zc = ob * qc;
         let f3 = rr + zc * (qq + zc * (pp + zc));
         let p2 = 2.0 * pp;
@@ -304,7 +359,7 @@ impl PreparedState<'_> {
     // Only a scalar direction is differentiated; no n*n*n tensor is built.
     pub(crate) fn critical_third_directional(&self, volume: f64, direction: &[f64]) -> Option<f64> {
         use crate::hyperdual::HyperDual;
-        if self.model.excess_gibbs.is_some() {
+        if self.model.excess_gibbs.is_some() || self.three_param.is_some() {
             return None;
         }
         let n = self.composition_slice().len();
@@ -395,14 +450,28 @@ impl PreparedState<'_> {
         let p = self.eos_pressure(v)?;
         let rt = R * self.temperature;
         let free = v - self.b;
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let denom = (v + d1 * self.b) * (v + d2 * self.b);
         let denom_b = (d1 + d2) * v + 2.0 * d1 * d2 * self.b;
-        let (integral, ib, ibb) = self.attraction_integral_derivatives(v);
+        let tp_derivs = self
+            .three_param
+            .as_ref()
+            .map(|tp| self.three_param_integral_derivs(v, tp));
+        let (integral, ib, ibb) = if let Some(d) = tp_derivs {
+            (d.i_val, d.i_b, d.i_bb)
+        } else {
+            self.attraction_integral_derivatives(v)
+        };
         let pressure_n = |i: usize| {
-            rt / free + rt * self.b_partial_slice()[i] / (free * free)
-                - 2.0 * self.a_partial_slice()[i] / denom
-                + self.a * denom_b * self.b_partial_slice()[i] / (denom * denom)
+            if let (Some(tp), Some(d)) = (&self.three_param, tp_derivs) {
+                rt / free + rt * self.b_partial_slice()[i] / (free * free)
+                    - 2.0 * self.a_partial_slice()[i] / denom
+                    + self.a * (d.i_veb * self.b_partial_slice()[i] + d.i_vec * tp.c_i[i])
+            } else {
+                rt / free + rt * self.b_partial_slice()[i] / (free * free)
+                    - 2.0 * self.a_partial_slice()[i] / denom
+                    + self.a * denom_b * self.b_partial_slice()[i] / (denom * denom)
+            }
         };
         let shift = |i: usize| {
             self.translation
@@ -412,8 +481,10 @@ impl PreparedState<'_> {
         for i in 0..n {
             let bi = self.b_partial_slice()[i];
             let di = 2.0 * self.a_partial_slice()[i];
+            let ci3 = self.three_param.as_ref().map_or(0.0, |tp| tp.c_i[i]);
+            let ic = tp_derivs.map_or(0.0, |d| d.i_c);
             log_fugacity[i] = (self.composition_slice()[i] * rt / free).ln() + bi / free
-                - (di * integral + self.a * ib * bi) / rt
+                - (di * integral + self.a * (ib * bi + ic * ci3)) / rt
                 - p.value * shift(i) / rt;
             for j in 0..n {
                 let bj = self.b_partial_slice()[j];
@@ -437,11 +508,21 @@ impl PreparedState<'_> {
                             * self.factors().0[j],
                     )
                 };
+                let c_extra = if let (Some(tp), Some(d)) = (&self.three_param, tp_derivs) {
+                    let cj3 = tp.c_i[j];
+                    let cnn3 = tp.c_ij[i * n + j];
+                    (di * cj3 + dj * ci3) * d.i_c
+                        + self.a
+                            * (d.i_bc * (bi * cj3 + bj * ci3) + d.i_cc * ci3 * cj3 + d.i_c * cnn3)
+                } else {
+                    0.0
+                };
                 dn[i * n + j] = (bi + bj + bnn) / free + bi * bj / (free * free)
                     - (dnn * integral
                         + (di * bj + dj * bi) * ib
                         + self.a * ibb * bi * bj
-                        + self.a * ib * bnn)
+                        + self.a * ib * bnn
+                        + c_extra)
                         / rt
                     - (shift(i) * pressure_n(j)
                         + shift(j) * pressure_n(i)
@@ -507,7 +588,8 @@ impl Cubic {
     /// For mixtures this is a numerical initial estimate, not VLE saturation.
     pub fn pseudo_saturation_pressure(&self, temperature: f64, z: &[f64]) -> Result<Saturation> {
         let state = self.prepare(temperature, z)?;
-        let (_, _, qc) = omega_with_critical_ratio(self.kind);
+        let (d1, d2) = state.deltas();
+        let (_, _, qc) = omega_with_critical_ratio_from_deltas(d1, d2);
         let center = qc * state.b;
         if state.eos_pressure(center)?.dv <= 0.0 {
             return Err(Error::InvalidInput(
@@ -637,7 +719,13 @@ impl Cubic {
             .zip(&self.components)
             .map(|(x, c)| x * c.critical_temperature)
             .sum();
-        let (oa, ob, qc) = omega_with_critical_ratio(self.kind);
+        let (oa, ob, qc) = if self.kind.is_three_parameter() {
+            let seed_state = self.prepare(t, z)?;
+            let (d1, d2) = seed_state.deltas();
+            omega_with_critical_ratio_from_deltas(d1, d2)
+        } else {
+            omega_with_critical_ratio(self.kind)
+        };
         for _ in 0..80 {
             let state = self.prepare(t, z)?;
             let f = state.a - (oa / ob) * R * t * state.b;
@@ -666,7 +754,26 @@ impl Cubic {
     // reducing it algebraically to SI can change that comparison by one ulp.
     pub(crate) fn baseline_pure_critical_pressure_seed(&self, component: usize) -> Result<f64> {
         let c = &self.components[component];
-        let (oa, ob, qc) = source_order_omega(self.kind);
+        let (oa, ob, qc, d1, d2) = if self.kind.is_three_parameter() {
+            let (oa, ob, oc, zc) = omega_ab_c_zc(self.kind, c.acentric_factor)?;
+            let (m1, m2) = if self.kind == CubicKind::SchmidtWenzel {
+                let sw =
+                    1.0 + 18.0 * c.acentric_factor + 9.0 * c.acentric_factor * c.acentric_factor;
+                let sq = sw.sqrt();
+                (
+                    (-1.0 - 3.0 * c.acentric_factor + sq) * 0.5,
+                    (-1.0 - 3.0 * c.acentric_factor - sq) * 0.5,
+                )
+            } else {
+                let sq = (ob * ob + 6.0 * ob * oc + oc * oc).sqrt();
+                ((-ob - oc + sq) / (2.0 * ob), (-ob - oc - sq) / (2.0 * ob))
+            };
+            (oa, ob, zc / ob, -m2, -m1)
+        } else {
+            let (oa, ob, qc) = source_order_omega(self.kind);
+            let (d1, d2) = self.kind.deltas();
+            (oa, ob, qc, d1, d2)
+        };
         let kr = 1000. * R;
         let krt = kr * c.critical_temperature;
         let a0 = oa * (krt * krt) / c.critical_pressure;
@@ -708,7 +815,6 @@ impl Cubic {
         }
         let (a, b) = last.ok_or(Error::NotConverged("source pure pseudo critical"))?;
         let v = (ob * qc) * b / ob;
-        let (d1, d2) = self.kind.deltas();
         let ppc = kr * tpc / (v - b) - a / ((v + d2 * b) * (v + d1 * b));
         positive(ppc, "source pure pseudo critical pressure")?;
         let t = c.critical_temperature;
@@ -869,6 +975,11 @@ impl Cubic {
             }
         }
         if options.mixing_rule.is_excess_gibbs() {
+            if kind.is_three_parameter() {
+                return Err(Error::Unsupported(
+                    "excess-Gibbs and Wong-Sandler mixing rules are not supported for three-parameter cubics (SW/PT)",
+                ));
+            }
             if matches!(
                 options.mixing_rule,
                 crate::excess_gibbs::MixingRule::HuronVidal1
@@ -950,6 +1061,11 @@ impl Cubic {
             model.enable_volume_translation(pure_ref)?;
         }
         if mixing_rule.is_excess_gibbs() {
+            if kind.is_three_parameter() {
+                return Err(Error::Unsupported(
+                    "excess-Gibbs and Wong-Sandler mixing rules are not supported for three-parameter cubics (SW/PT)",
+                ));
+            }
             if matches!(
                 mixing_rule,
                 crate::excess_gibbs::MixingRule::HuronVidal1
@@ -1003,6 +1119,11 @@ impl Cubic {
             model.enable_volume_translation("DEFAULT")?;
         }
         if mixing_rule.is_excess_gibbs() {
+            if kind.is_three_parameter() {
+                return Err(Error::Unsupported(
+                    "excess-Gibbs and Wong-Sandler mixing rules are not supported for three-parameter cubics (SW/PT)",
+                ));
+            }
             if matches!(
                 mixing_rule,
                 crate::excess_gibbs::MixingRule::HuronVidal1
@@ -1071,6 +1192,11 @@ impl Cubic {
             }
         }
         if mixing_rule.is_excess_gibbs() {
+            if kind.is_three_parameter() {
+                return Err(Error::Unsupported(
+                    "excess-Gibbs and Wong-Sandler mixing rules are not supported for three-parameter cubics (SW/PT)",
+                ));
+            }
             let comp_idents: Vec<&str> = model.components.iter().map(|c| c.ident).collect();
             let cpa_eos_name = match kind {
                 CubicKind::SoaveRedlichKwong => "CPA-SRK",
@@ -1342,7 +1468,11 @@ impl Cubic {
                 crate::beta::quantum_component(component);
             }
         }
-        let (omega_a, omega_b) = omega(kind);
+        if quantum && kind.is_three_parameter() {
+            return Err(Error::Unsupported(
+                "quantum covolume beta is not supported for three-parameter cubics (SW/PT)",
+            ));
+        }
         let ideal_gases = components
             .iter()
             .map(|c| crate::ideal::IdealGas::new(&crate::component::ideal_component(c)))
@@ -1356,6 +1486,7 @@ impl Cubic {
             ideal_gases,
             a0: Vec::with_capacity(count),
             bi: Vec::with_capacity(count),
+            ci: Vec::with_capacity(count),
             alpha,
             variable_beta: quantum,
             beta: components
@@ -1384,11 +1515,15 @@ impl Cubic {
         for c in &model.components {
             positive(c.critical_temperature, "critical temperature")?;
             positive(c.critical_pressure, "critical pressure")?;
+            let (omega_a, omega_b, omega_c, _) = omega_ab_c_zc(kind, c.acentric_factor)?;
             let rt_c = R * c.critical_temperature;
             model.a0.push(omega_a * (rt_c * rt_c) / c.critical_pressure);
             model
                 .bi
                 .push(omega_b * R * c.critical_temperature / c.critical_pressure);
+            model
+                .ci
+                .push(omega_c * R * c.critical_temperature / c.critical_pressure);
         }
         for i in 0..count {
             for j in i + 1..count {
@@ -1833,6 +1968,7 @@ impl Cubic {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_component_criticals_internal(
         &mut self,
         i: usize,
@@ -1841,6 +1977,7 @@ impl Cubic {
         acf: f64,
         a0: f64,
         bi: f64,
+        ci: f64,
     ) -> Result<()> {
         positive(tc, "critical temperature")?;
         positive(pc, "critical pressure")?;
@@ -1849,6 +1986,11 @@ impl Cubic {
         }
         positive(a0, "derived pure attraction parameter a0")?;
         positive(bi, "derived pure covolume parameter b")?;
+        if !ci.is_finite() {
+            return Err(Error::InvalidInput(
+                "finite pure third parameter c required",
+            ));
+        }
         let comp = self
             .components
             .get_mut(i)
@@ -1858,6 +2000,7 @@ impl Cubic {
         comp.acentric_factor = acf;
         self.a0[i] = a0;
         self.bi[i] = bi;
+        self.ci[i] = ci;
         Ok(())
     }
 
@@ -1903,6 +2046,18 @@ impl Cubic {
 
     #[inline]
     fn validate_beta_mixing_compatibility(&self) -> Result<()> {
+        if self.kind.is_three_parameter() && self.variable_beta {
+            return Err(Error::Unsupported(
+                "temperature-dependent covolume beta is not supported for three-parameter cubics (SW/PT)",
+            ));
+        }
+        if self.kind.is_three_parameter()
+            && self.mixing_rule != crate::excess_gibbs::MixingRule::VdW
+        {
+            return Err(Error::Unsupported(
+                "excess-Gibbs and Wong-Sandler mixing rules are not supported for three-parameter cubics (SW/PT)",
+            ));
+        }
         if self.variable_beta && self.mixing_rule.is_excess_gibbs() && !self.mixing_rule.is_unifac()
         {
             return Err(Error::Unsupported(
@@ -2383,6 +2538,50 @@ impl Cubic {
         } else {
             None
         };
+        let three_param = if self.kind.is_three_parameter() {
+            let b_part = &buffer[2 * n..3 * n];
+            let (c, c_euler, c_i, c_ij) = if self.kind == CubicKind::SchmidtWenzel {
+                let mut sum1 = 0.0;
+                let mut sum2 = 0.0;
+                let mut bi07 = Vec::with_capacity(n);
+                for (i, &xi) in composition.iter().enumerate() {
+                    let b07 = b_part[i].powf(0.7);
+                    bi07.push(b07);
+                    sum1 += xi * self.components[i].acentric_factor * b07;
+                    sum2 += xi * b07;
+                }
+                if !sum2.is_finite() || sum2 <= 0.0 {
+                    return Err(Error::InvalidInput(
+                        "non-positive Schmidt-Wenzel covolume sum",
+                    ));
+                }
+                let c_mix = sum1 / sum2;
+                let mut ci_vec = vec![0.0; n];
+                let mut cij_vec = vec![0.0; n * n];
+                for i in 0..n {
+                    let acfi = self.components[i].acentric_factor;
+                    ci_vec[i] = (bi07[i] / sum2) * (acfi - c_mix);
+                    for j in 0..n {
+                        let acfj = self.components[j].acentric_factor;
+                        cij_vec[i * n + j] =
+                            -(bi07[i] * bi07[j] / (sum2 * sum2)) * (acfi + acfj - 2.0 * c_mix);
+                    }
+                }
+                (c_mix, 0.0, ci_vec, cij_vec)
+            } else {
+                // Patel-Teja: linear c mixing (cbmix::cbCalcCmix).
+                let c_mix: f64 = composition
+                    .iter()
+                    .zip(&self.ci)
+                    .map(|(&x, &ci)| x * ci)
+                    .sum();
+                (c_mix, c_mix, self.ci.clone(), vec![0.0; n * n])
+            };
+            let tp = compute_three_param(self.kind, b, c, c_euler, c_i, c_ij)?;
+            Some(tp)
+        } else {
+            None
+        };
         Ok(PreparedState {
             model: self,
             temperature,
@@ -2396,6 +2595,7 @@ impl Cubic {
             beta,
             translation,
             wong_sandler: prepared_wong_sandler,
+            three_param,
         })
     }
     /// Complete 10-block reduced residual Helmholtz energy `F = A^res / (R T)`
@@ -2514,7 +2714,7 @@ impl PreparedState<'_> {
         } else {
             -(free / v_unit).ln()
         };
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let (i_val, _, _) = self.attraction_integral_derivatives(v_eos);
         let f_cubic = f_rep - (self.a / rt) * i_val;
 
@@ -2593,14 +2793,25 @@ impl PreparedState<'_> {
         let f_rep_tv = inv_free2 * w_t;
         let f_rep_vv = (self.b - c) * (2.0 * v_unit + c - self.b) / (v_unit * v_unit * free * free);
 
-        // Attraction term: F_att = -(D / (R T)) * I(V_eos, B)
-        let (d1, d2) = self.model.kind.deltas();
-        let (i_val, i_b, i_bb) = self.attraction_integral_derivatives(v_eos);
+        // Attraction term: F_att = -(D / (R T)) * I(V_eos, B, C)
+        let (d1, d2) = self.deltas();
         let denom = (v_eos + d1 * self.b) * (v_eos + d2 * self.b);
         let denom2 = denom * denom;
         let i_ve = -1.0 / denom;
         let i_veve = (2.0 * v_eos + (d1 + d2) * self.b) / denom2;
-        let i_veb = ((d1 + d2) * v_eos + 2.0 * d1 * d2 * self.b) / denom2;
+        let tp_derivs = self
+            .three_param
+            .as_ref()
+            .map(|tp| self.three_param_integral_derivs(v_eos, tp));
+        let (i_val, i_b, i_bb, i_veb) = if let Some(d) = tp_derivs {
+            (d.i_val, d.i_b, d.i_bb, d.i_veb)
+        } else {
+            let (iv, ib, ibb) = self.attraction_integral_derivatives(v_eos);
+            let iveb = ((d1 + d2) * v_eos + 2.0 * d1 * d2 * self.b) / denom2;
+            (iv, ib, ibb, iveb)
+        };
+        let (i_c, i_bc, i_cc, i_vec) =
+            tp_derivs.map_or((0.0, 0.0, 0.0, 0.0), |d| (d.i_c, d.i_bc, d.i_cc, d.i_vec));
 
         let alpha = mix.d * inv_rt;
         let alpha_t = (mix.d_t - mix.d * inv_t) * inv_rt;
@@ -2651,11 +2862,15 @@ impl PreparedState<'_> {
             let ait = (mix.d_it[i] - mix.d_i[i] * inv_t) * inv_rt;
             alpha_i_vec[i] = ai;
 
-            let ii = i_ve * ci + i_b * bi;
-            let ivi = i_veve * ci + i_veb * bi;
+            let c3i = self.three_param.as_ref().map_or(0.0, |tp| tp.c_i[i]);
+            let c3_euler = self.three_param.as_ref().map_or(0.0, |tp| tp.c_euler);
+            let ii = i_ve * ci + i_b * bi + i_c * c3i;
+            let ivi = i_veve * ci + i_veb * bi + i_vec * c3i;
             let iti = i_veve * c_t * ci
                 + i_veb * (c_t * bi + ci * mix.b_t)
+                + i_vec * (c_t * c3i)
                 + i_bb * mix.b_t * bi
+                + i_bc * mix.b_t * c3i
                 + i_ve * cit
                 + i_b * bit;
             i_i_vec[i] = ii;
@@ -2667,12 +2882,13 @@ impl PreparedState<'_> {
             if need_pressure && need_p_n {
                 // Separate extensive scaling (-p_v_cubic * v_unit) from
                 // translation and composition deviations using Euler's theorem
-                // (2*i_ve + v_eos*i_veve + b*i_veb = 0) so pure-fluid extensivity
-                // has zero c - c cancellation even when v_unit ~ ulp(c).
+                // so pure-fluid extensivity has zero c - c cancellation even
+                // when v_unit ~ ulp(c).
                 p_n.push(
                     -p_v_cubic * v_unit
                         + p_v_cubic * (ci - c)
                         + (rt * inv_free2 + mix.d * i_veb) * (bi - self.b)
+                        + mix.d * i_vec * (c3i - c3_euler)
                         + (mix.d_i[i] - 2.0 * mix.d) * i_ve,
                 );
             }
@@ -2684,6 +2900,7 @@ impl PreparedState<'_> {
                 .as_ref()
                 .map_or(0.0, |tr| tr.components[i].value);
             let bi = mix.b_i[i];
+            let c3i = self.three_param.as_ref().map_or(0.0, |tp| tp.c_i[i]);
             let wi = w_i_vec[i];
             let ai = alpha_i_vec[i];
             let ii = i_i_vec[i];
@@ -2693,11 +2910,22 @@ impl PreparedState<'_> {
                     .as_ref()
                     .map_or(0.0, |tr| tr.components[j].value);
                 let bj = mix.b_i[j];
+                let c3j = self.three_param.as_ref().map_or(0.0, |tp| tp.c_i[j]);
+                let c3ij = self
+                    .three_param
+                    .as_ref()
+                    .map_or(0.0, |tp| tp.c_ij[i * nc + j]);
                 let wj = w_i_vec[j];
                 let bij = mix.b_ij[i * nc + j];
                 let aij = mix.d_ij[i * nc + j] * inv_rt;
-                let iij =
-                    i_veve * ci * cj + i_veb * (ci * bj + cj * bi) + i_bb * bi * bj + i_b * bij;
+                let iij = i_veve * ci * cj
+                    + i_veb * (ci * bj + cj * bi)
+                    + i_vec * (ci * c3j + cj * c3i)
+                    + i_bb * bi * bj
+                    + i_bc * (bi * c3j + bj * c3i)
+                    + i_cc * c3i * c3j
+                    + i_b * bij
+                    + i_c * c3ij;
                 let rep_ij = -inv_free * (wi + wj - bij) + inv_free2 * wi * wj;
                 let att_ij = -(aij * i_val + ai * i_i_vec[j] + alpha_i_vec[j] * ii + alpha * iij);
                 f_nn[i * nc + j] = rep_ij + att_ij;
@@ -2834,7 +3062,7 @@ impl PreparedState<'_> {
         let t = self.temperature;
         let rt = R * t;
         let free = volume - self.b;
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let integral = self.attraction_integral(volume);
         let denom = (volume + d1 * self.b) * (volume + d2 * self.b);
         let integral_v = -1.0 / denom;
@@ -2885,14 +3113,28 @@ impl PreparedState<'_> {
         let t = self.temperature;
         let rt = R * t;
         let free = volume - self.b;
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let denom = (volume + d1 * self.b) * (volume + d2 * self.b);
         let denom_b = (d1 + d2) * volume + 2.0 * d1 * d2 * self.b;
-        let (integral, ib, ibb) = self.attraction_integral_derivatives(volume);
+        let tp_derivs = self
+            .three_param
+            .as_ref()
+            .map(|tp| self.three_param_integral_derivs(volume, tp));
+        let (integral, ib, ibb) = if let Some(d) = tp_derivs {
+            (d.i_val, d.i_b, d.i_bb)
+        } else {
+            self.attraction_integral_derivatives(volume)
+        };
         let pressure_n = |i: usize| {
-            rt / free + rt * self.b_partial_slice()[i] / (free * free)
-                - 2.0 * self.a_partial_slice()[i] / denom
-                + self.a * denom_b * self.b_partial_slice()[i] / (denom * denom)
+            if let (Some(tp), Some(d)) = (&self.three_param, tp_derivs) {
+                rt / free + rt * self.b_partial_slice()[i] / (free * free)
+                    - 2.0 * self.a_partial_slice()[i] / denom
+                    + self.a * (d.i_veb * self.b_partial_slice()[i] + d.i_vec * tp.c_i[i])
+            } else {
+                rt / free + rt * self.b_partial_slice()[i] / (free * free)
+                    - 2.0 * self.a_partial_slice()[i] / denom
+                    + self.a * denom_b * self.b_partial_slice()[i] / (denom * denom)
+            }
         };
         for i in 0..n {
             let ai_t = if let Some(ait) = &self.ai_t {
@@ -2909,9 +3151,11 @@ impl PreparedState<'_> {
             };
             let bi = self.b_partial_slice()[i];
             let di = 2.0 * self.a_partial_slice()[i];
+            let c3i = self.three_param.as_ref().map_or(0.0, |tp| tp.c_i[i]);
+            let ic = tp_derivs.map_or(0.0, |d| d.i_c);
             let pi = pressure_n(i);
-            let mut fnt =
-                -(2.0 * ai_t - di / t) * integral / rt - (self.at - self.a / t) * ib * bi / rt;
+            let mut fnt = -(2.0 * ai_t - di / t) * integral / rt
+                - (self.at - self.a / t) * (ib * bi + ic * c3i) / rt;
             if let Some(beta) = &self.beta {
                 let bt = beta.dt;
                 let bit = beta.partial_t[i];
@@ -2949,11 +3193,21 @@ impl PreparedState<'_> {
                         ),
                     )
                 };
+                let c_extra = if let (Some(tp), Some(d)) = (&self.three_param, tp_derivs) {
+                    let c3j = tp.c_i[j];
+                    let c3nn = tp.c_ij[i * n + j];
+                    (di * c3j + dj * c3i) * d.i_c
+                        + self.a
+                            * (d.i_bc * (bi * c3j + bj * c3i) + d.i_cc * c3i * c3j + d.i_c * c3nn)
+                } else {
+                    0.0
+                };
                 let fnn = (bi + bj + bnn) / free + bi * bj / (free * free)
                     - (dnn * integral
                         + (di * bj + dj * bi) * ib
                         + self.a * ibb * bi * bj
-                        + self.a * ib * bnn)
+                        + self.a * ib * bnn
+                        + c_extra)
                         / rt;
                 dn[i * n + j] = fnn + 1.0 + pi * pressure_n(j) / (rt * p.dv);
             }
@@ -2967,8 +3221,99 @@ impl PreparedState<'_> {
         Ok(())
     }
 
+    #[inline]
+    fn deltas(&self) -> (f64, f64) {
+        if let Some(tp) = &self.three_param {
+            (tp.d1, tp.d2)
+        } else {
+            self.model.kind.deltas()
+        }
+    }
+
+    fn three_param_integral_derivs(
+        &self,
+        v_eos: f64,
+        tp: &PreparedThreeParam,
+    ) -> ThreeParamIntegralDerivs {
+        let b = self.b;
+        let m1 = tp.m1;
+        let m2 = tp.m2;
+        let m = m1 - m2;
+        let n1 = v_eos - m1 * b;
+        let n2 = v_eos - m2 * b;
+        let mb_inv = 1.0 / (m * b);
+        let h = ((m * b) / n1).ln_1p();
+        let i_val = h * mb_inv;
+
+        let m_b = tp.m1_b - tp.m2_b;
+        let m_c = tp.m1_c - tp.m2_c;
+        let m_bb = tp.m1_bb - tp.m2_bb;
+        let m_bc = tp.m1_bc - tp.m2_bc;
+        let m_cc = tp.m1_cc - tp.m2_cc;
+
+        let n1_b = -tp.m1_b * b - m1;
+        let n2_b = -tp.m2_b * b - m2;
+        let n1_c = -tp.m1_c * b;
+        let n2_c = -tp.m2_c * b;
+
+        let n1_bb = -tp.m1_bb * b - 2.0 * tp.m1_b;
+        let n2_bb = -tp.m2_bb * b - 2.0 * tp.m2_b;
+        let n1_bc = -tp.m1_bc * b - tp.m1_c;
+        let n2_bc = -tp.m2_bc * b - tp.m2_c;
+        let n1_cc = -tp.m1_cc * b;
+        let n2_cc = -tp.m2_cc * b;
+
+        let inv_n1 = 1.0 / n1;
+        let inv_n2 = 1.0 / n2;
+        let h_v = inv_n2 - inv_n1;
+        let h_b = n2_b * inv_n2 - n1_b * inv_n1;
+        let h_c = n2_c * inv_n2 - n1_c * inv_n1;
+
+        let h_vb = n1_b * inv_n1 * inv_n1 - n2_b * inv_n2 * inv_n2;
+        let h_vc = n1_c * inv_n1 * inv_n1 - n2_c * inv_n2 * inv_n2;
+
+        let h_bb = n2_bb * inv_n2 - n1_bb * inv_n1 - (n2_b * inv_n2) * (n2_b * inv_n2)
+            + (n1_b * inv_n1) * (n1_b * inv_n1);
+        let h_bc = n2_bc * inv_n2 - n1_bc * inv_n1 + (n1_b * n1_c) * inv_n1 * inv_n1
+            - (n2_b * n2_c) * inv_n2 * inv_n2;
+        let h_cc = n2_cc * inv_n2 - n1_cc * inv_n1 - (n2_c * inv_n2) * (n2_c * inv_n2)
+            + (n1_c * inv_n1) * (n1_c * inv_n1);
+
+        let inv_b = 1.0 / b;
+        let inv_m = 1.0 / m;
+        let i_b = mb_inv * (h_b - h * m_b * inv_m - h * inv_b);
+        let i_c = mb_inv * (h_c - h * m_c * inv_m);
+        let i_veb = mb_inv * (h_vb - h_v * m_b * inv_m - h_v * inv_b);
+        let i_vec = mb_inv * (h_vc - h_v * m_c * inv_m);
+        let i_bb = -i_b * (inv_b + m_b * inv_m)
+            + mb_inv
+                * (h_bb - h_b * (m_b * inv_m + inv_b)
+                    + h * (inv_b * inv_b + (m_b * inv_m) * (m_b * inv_m) - m_bb * inv_m));
+        let i_bc = -i_b * m_c * inv_m
+            + mb_inv
+                * (h_bc - (h_c * m_b + h * m_bc) * inv_m + h * m_b * m_c * inv_m * inv_m
+                    - h_c * inv_b);
+        let i_cc = mb_inv
+            * (h_cc - (2.0 * h_c * m_c + h * m_cc) * inv_m + 2.0 * h * m_c * m_c * inv_m * inv_m);
+
+        ThreeParamIntegralDerivs {
+            i_val,
+            i_b,
+            i_c,
+            i_bb,
+            i_bc,
+            i_cc,
+            i_veb,
+            i_vec,
+        }
+    }
+
     fn attraction_integral_derivatives(&self, volume: f64) -> (f64, f64, f64) {
-        let (d1, d2) = self.model.kind.deltas();
+        if let Some(tp) = &self.three_param {
+            let d = self.three_param_integral_derivs(volume, tp);
+            return (d.i_val, d.i_b, d.i_bb);
+        }
+        let (d1, d2) = self.deltas();
         if d1 == d2 {
             return (1.0 / volume, 0.0, 0.0);
         }
@@ -3190,7 +3535,7 @@ impl PreparedState<'_> {
     /// constant shift and does not change it.
     pub fn pressure_second_derivative(&self, volume: f64) -> Result<f64> {
         self.volume_check(volume)?;
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let eos = self.eos_volume(volume);
         let free = eos - self.b;
         let denom = (eos + d1 * self.b) * (eos + d2 * self.b);
@@ -3204,7 +3549,7 @@ impl PreparedState<'_> {
         if !volume.is_finite() || volume <= self.b {
             return Err(Error::InvalidInput("EOS volume must exceed covolume"));
         }
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let denom = (volume + d1 * self.b) * (volume + d2 * self.b);
         let free = volume - self.b;
         let beta_dt = self.beta.as_ref().map_or(0., |beta| {
@@ -3220,7 +3565,7 @@ impl PreparedState<'_> {
     }
 
     fn attraction_integral(&self, volume: f64) -> f64 {
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         if d1 == d2 {
             1.0 / volume
         } else {
@@ -3271,7 +3616,7 @@ impl PreparedState<'_> {
         // The large molar volume of the original estimate.
         const LARGE_VOLUME: f64 = 1.0e7;
         let volume = self.eos_volume(LARGE_VOLUME);
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let free = volume - self.b;
         let denom = (volume + d1 * self.b) * (volume + d2 * self.b);
         let slope = 2.0 * volume + (d1 + d2) * self.b;
@@ -3343,6 +3688,23 @@ impl PreparedState<'_> {
         let rt = R * self.temperature;
         let z = p * volume / rt;
         let repulsion = (z * (1.0 - self.b / volume)).ln();
+        if let Some(tp) = &self.three_param {
+            let d = self.three_param_integral_derivs(volume, tp);
+            let free = volume - self.b;
+            for (i, phi) in output.iter_mut().enumerate() {
+                let bi = self.b_partial_slice()[i];
+                let c3i = tp.c_i[i];
+                *phi = bi / free
+                    - repulsion
+                    - (2.0 * self.a_partial_slice()[i] * d.i_val
+                        + self.a * (d.i_b * bi + d.i_c * c3i))
+                        / rt;
+                if let Some(shift) = &self.translation {
+                    *phi -= p * shift.components[i].value / rt;
+                }
+            }
+            return Ok(());
+        }
         let integral = self.attraction_integral(volume) / rt;
         for (i, phi) in output.iter_mut().enumerate() {
             let br = self.b_partial_slice()[i] / self.b;
@@ -3381,7 +3743,7 @@ impl PreparedState<'_> {
         let rt = R * self.temperature;
         let a = self.a * pressure / (rt * rt);
         let b = self.b * pressure / rt;
-        let (d1, d2) = self.model.kind.deltas();
+        let (d1, d2) = self.deltas();
         let u = d1 + d2;
         let w = d1 * d2;
         let (zroots, nz) = numerics::cubic_roots(
@@ -3459,8 +3821,186 @@ fn omega(kind: CubicKind) -> (f64, f64) {
     (a, b)
 }
 
-fn omega_with_critical_ratio(kind: CubicKind) -> (f64, f64, f64) {
-    let (d1, d2) = kind.deltas();
+fn compute_three_param(
+    kind: CubicKind,
+    b: f64,
+    c: f64,
+    c_euler: f64,
+    c_i: Vec<f64>,
+    c_ij: Vec<f64>,
+) -> Result<PreparedThreeParam> {
+    let tp = if kind == CubicKind::SchmidtWenzel {
+        let sw = 1.0 + 18.0 * c + 9.0 * c * c;
+        if !sw.is_finite() || sw <= 0.0 {
+            return Err(Error::InvalidInput(
+                "invalid Schmidt-Wenzel discriminant for mixture acentric factor",
+            ));
+        }
+        let sq = sw.sqrt();
+        let m1 = (-1.0 - 3.0 * c + sq) * 0.5;
+        let m2 = (-1.0 - 3.0 * c - sq) * 0.5;
+        let m1_c = -1.5 + 4.5 * (1.0 + c) / sq;
+        let m2_c = -1.5 - 4.5 * (1.0 + c) / sq;
+        let m1_cc = 4.5 * (sw - 9.0 * (1.0 + c) * (1.0 + c)) / (sw * sq);
+        let m2_cc = -m1_cc;
+        PreparedThreeParam {
+            d1: -m2,
+            d2: -m1,
+            m1,
+            m2,
+            m1_b: 0.0,
+            m2_b: 0.0,
+            m1_c,
+            m2_c,
+            m1_bb: 0.0,
+            m2_bb: 0.0,
+            m1_bc: 0.0,
+            m2_bc: 0.0,
+            m1_cc,
+            m2_cc,
+            c_euler,
+            c_i,
+            c_ij,
+        }
+    } else {
+        // Patel-Teja: cbmix::cbCalcM (case cbPT).
+        let sq2 = b * b + 6.0 * b * c + c * c;
+        if !sq2.is_finite() || sq2 <= 0.0 {
+            return Err(Error::InvalidInput(
+                "invalid Patel-Teja discriminant for mixture (b, c)",
+            ));
+        }
+        let sq = sq2.sqrt();
+        let m1 = (-b - c + sq) / (2.0 * b);
+        let m2 = (-b - c - sq) / (2.0 * b);
+        let m1_b = -(c * (3.0 * b - sq + c)) / (2.0 * sq * b * b);
+        let m2_b = (c * (3.0 * b + sq + c)) / (2.0 * sq * b * b);
+        let m1_c = (3.0 * b - sq + c) / (2.0 * sq * b);
+        let m2_c = -(3.0 * b + sq + c) / (2.0 * sq * b);
+        let t2 = b * b + 5.0 * b * c + 3.0 * c * c;
+        let t3 = b * b * b * sq * sq2;
+        let t4 = c * c * c;
+        let m1_bb = c * (3.0 * b * t2 - sq * sq2 + t4) / t3;
+        let m2_bb = -(c * (3.0 * b * t2 + sq * sq2 + t4)) / t3;
+        let t1 = 3.0 * b + c;
+        let m1_cc = -(t1 * t1 - sq2) / (2.0 * sq2 * sq * b);
+        let m2_cc = -m1_cc;
+        let m1_bc = -((t1 - sq) * (b * (b + 3.0 * c) - c * sq)) / (2.0 * sq * sq2 * b * b);
+        let m2_bc = ((t1 + sq) * (b * (b + 3.0 * c) + c * sq)) / (2.0 * sq * sq2 * b * b);
+        PreparedThreeParam {
+            d1: -m2,
+            d2: -m1,
+            m1,
+            m2,
+            m1_b,
+            m2_b,
+            m1_c,
+            m2_c,
+            m1_bb,
+            m2_bb,
+            m1_bc,
+            m2_bc,
+            m1_cc,
+            m2_cc,
+            c_euler,
+            c_i,
+            c_ij,
+        }
+    };
+    if ![
+        tp.m1, tp.m2, tp.m1_b, tp.m2_b, tp.m1_c, tp.m2_c, tp.m1_bb, tp.m2_bb, tp.m1_bc, tp.m2_bc,
+        tp.m1_cc, tp.m2_cc,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        return Err(Error::InvalidInput(
+            "non-finite three-parameter cubic coefficients",
+        ));
+    }
+    Ok(tp)
+}
+
+/// Per-component `(omega_a, omega_b, omega_c, z_crit)` matching `cbmix::cbCalcOmegaZc`.
+pub(crate) fn omega_ab_c_zc(kind: CubicKind, acf: f64) -> Result<(f64, f64, f64, f64)> {
+    if !acf.is_finite() {
+        return Err(Error::InvalidInput("finite acentric factor required"));
+    }
+    match kind {
+        CubicKind::SchmidtWenzel => {
+            let mut bc = 0.25989 - 0.0217 * acf + 0.00375 * acf * acf;
+            let mut converged = false;
+            for _ in 0..9 {
+                let f = (6.0 * acf + 1.0) * bc * bc * bc + 3.0 * bc * bc + 3.0 * bc - 1.0;
+                let fd = 3.0 * (6.0 * acf + 1.0) * bc * bc + 6.0 * bc + 3.0;
+                let fdd = 6.0 * (6.0 * acf + 1.0) * bc + 6.0;
+                let arg = 1.0 - 2.0 * f * fdd / (fd * fd);
+                let arg = if arg > 0.0 { arg.sqrt() } else { 1.0 };
+                let dbc = -2.0 * f / (fd * (1.0 + arg));
+                bc += dbc;
+                if dbc.abs() <= 1e-10 {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged || !bc.is_finite() || bc <= 0.0 {
+                return Err(Error::NotConverged(
+                    "Schmidt-Wenzel critical compressibility iteration failed",
+                ));
+            }
+            let kc = 1.0 / (3.0 * (1.0 + bc * acf));
+            let omega_b = bc * kc;
+            let argum = 1.0 - kc * (1.0 - bc);
+            let omega_a = argum * argum * argum;
+            if ![omega_a, omega_b, kc]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+            {
+                return Err(Error::InvalidInput(
+                    "invalid Schmidt-Wenzel critical parameters for acentric factor",
+                ));
+            }
+            Ok((omega_a, omega_b, 0.0, kc))
+        }
+        CubicKind::PatelTeja => {
+            let zc = 0.329032 - 0.076799 * acf + 0.0211947 * acf * acf;
+            let omega_c = 1.0 - 3.0 * zc;
+            let mut bc = zc;
+            for _ in 0..9 {
+                let f =
+                    bc * bc * bc + (2.0 - 3.0 * zc) * bc * bc + 3.0 * zc * zc * bc - zc * zc * zc;
+                let fd = 3.0 * bc * bc + 2.0 * (2.0 - 3.0 * zc) * bc + 3.0 * zc * zc;
+                let fdd = 6.0 * bc + 2.0 * (2.0 - 3.0 * zc);
+                let arg = 1.0 - 2.0 * f * fdd / (fd * fd);
+                let arg = if arg > 0.0 { arg.sqrt() } else { 1.0 };
+                let dbc = -2.0 * f / (fd * (1.0 + arg));
+                bc += dbc;
+                if dbc.abs() <= 1e-10 {
+                    break;
+                }
+            }
+            let omega_b = bc;
+            let omega_a =
+                3.0 * zc * zc + 3.0 * (1.0 - 2.0 * zc) * omega_b + omega_b * omega_b + omega_c;
+            if ![omega_a, omega_b, zc]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+                || !omega_c.is_finite()
+            {
+                return Err(Error::InvalidInput(
+                    "invalid Patel-Teja critical parameters for acentric factor",
+                ));
+            }
+            Ok((omega_a, omega_b, omega_c, zc))
+        }
+        _ => {
+            let (oa, ob, qc) = omega_with_critical_ratio(kind);
+            Ok((oa, ob, 0.0, ob * qc))
+        }
+    }
+}
+
+fn omega_with_critical_ratio_from_deltas(d1: f64, d2: f64) -> (f64, f64, f64) {
     let (m1, m2) = (-d2, -d1);
     let mut zcomb = 5.0;
     let (mut n, mut n1, mut n2) = (0.0, 0.0, 0.0);
@@ -3482,6 +4022,11 @@ fn omega_with_critical_ratio(kind: CubicKind) -> (f64, f64, f64) {
     let arg = n1 * n2 / (n * n1 + n * n2);
     let b = (1.0 - arg) / (zcomb - 1.0);
     (b * (1.0 / n - b) * n1 * n2, b, zcomb)
+}
+
+fn omega_with_critical_ratio(kind: CubicKind) -> (f64, f64, f64) {
+    let (d1, d2) = kind.deltas();
+    omega_with_critical_ratio_from_deltas(d1, d2)
 }
 
 // Preserve Fortran's exponentiation grouping as well as its iteration order.

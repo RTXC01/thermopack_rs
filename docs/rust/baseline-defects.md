@@ -818,10 +818,13 @@ identified the following upstream Fortran defects:
 5. `src/eoslibinit.f90:1211` (`init_multiparameter`): checks
    `if (str_eq(meos, "MEOS") .and. .not. str_eq(ref_state, "DEFAULT"))`, which
    is unreachable because `allocate_eos` only accepts `"NIST_MEOS"`, `"LJ_MEOS"`,
-   `"LJTS_MEOS"`, `"MBWR19"`, `"MBWR32"`, and `"NIST_MEOS_MIX"`. Non-default
-   reference states are silently ignored in Fortran; native
-   `ThermoModel::init_multiparameter` returns explicit `Error::Unsupported`
-   until roadmap PR 8.
+   `"LJTS_MEOS"`, `"MBWR19"`, `"MBWR32"`, and `"NIST_MEOS_MIX"`. Even if reached,
+   `get_ref_state_spec_default`/`set_ref_state_default` in
+   `src/multiparameter_base.f90:992-1009` are no-ops. Non-default reference
+   states are therefore silently ignored in Fortran; roadmap PR 8 implements
+   physical `IIR`, `NBP`, `ASHRAE`, `IDGAS`, and `TRIPLE_POINT` offsets on
+   `Multiparameter`, `MultiparameterIdealMixture`, and
+   `ThermoModel::init_multiparameter`.
 6. `src/eoslibinit.f90:745-750` (`init_thermo`): calls `allocate_eos(ncomp, eos)`
    before stripping `"-PENELOUX"`, so `"SRK-PENELOUX"` and `"PR-PENELOUX"` abort
    with `unknown eos`. Native `ThermoModel::init_thermo` handles both labels.
@@ -856,3 +859,72 @@ Defects 1, 2, 4, 5, and 7 are verified live and fail-closed against
 negative self-test for defect 1 under both `python` and `python -O`), and
 defects 1–10 are verified in `tests/thermo_model_engine.rs`. See
 [thermo-model-engine.md](thermo-model-engine.md).
+
+## Residual-EOS family completion upstream defects (Roadmap PR 8)
+
+Audit and live exact-source qualification of the residual-EOS family completion
+milestone (`tools/rust_port/validate_residual_eos_completion.py`,
+`tests/residual_eos_completion.rs`) verified the following eight upstream
+Fortran `d68c794` defects and undefined boundaries directly against
+`.reference/thermopack.dll` (with negative parser self-tests under both
+`python` and `python -O`):
+
+1. `src/eoslibinit.f90` / `src/eosdata.f90` (`init_lj(model='UV')`):
+   `eosLJ_UV` is absent from `eosdata.f90` and no full-LJ UV polynomial table
+   exists in `d68c794`; calling `init_lj(model='UV')` terminates with
+   `"unknown eos"`. Native `ThermoModel::init_lj("UV")` preserves fail-closed
+   `Error::Unsupported`.
+2. `src/eoslibinit.f90:1211` and `src/multiparameter_base.f90:992-1009`
+   (`init_multiparameter(..., "IIR")`): dead-code `str_eq(meos, "MEOS")` guard
+   plus no-op `set_ref_state_default` leave `(h, s)` identical to `"DEFAULT"`.
+   Native `Multiparameter::with_reference_state`,
+   `MultiparameterIdealMixture::with_reference_state`, and
+   `ThermoModel::init_multiparameter` implement physical `IIR`, `NBP`,
+   `ASHRAE`, `IDGAS`, and `TRIPLE_POINT` offsets (verified against exact
+   reference-state constraints and invariant `P`/`Cp`/`Cv`/speed of sound).
+3. `src/mbwr_additional.f90:235-236` (`MBWR_stableDensity`): passes molar
+   volume `V = 1.0 / rho` where `rho` is in `mol/L` (so `V` is in `L/mol`,
+   1000x too large) into `MBWR_Gres` (which evaluates SI `m^3/mol`). At
+   `C1, 150 K, 1.0 MPa` (below `P_sat ≈ 1.041 MPa`, physically vapor), the
+   factor-1000 error shifts `G_res` by `~R*T*ln(1000)` and selects the liquid
+   root (`~22.0 mol/L`). Native `Mbwr::stable_density` uses physical SI
+   `V = 1 / rho_si` (selecting vapor), while `Mbwr::baseline_stable_density`
+   reproduces Fortran's `MBWR_stableDensity` exactly.
+4. `src/mbwr.f90:909-916` (`newton_density(..., meta_extrem=.true.)`) and
+   `src/mbwr.f90:956-972` (`MBWR_density`): `newton_density` calls
+   `find_extremum(..., rho_inout)` to locate the spinodal and immediately
+   overwrites `rho_inout = rho_new` (`-1.0`); `MBWR_density` also fails to
+   forward `meta_extrem` in its `redT < 1.005` branch and can leave `MBWR_dens`
+   unassigned. Native `PreparedMbwrDensity::density_meta_extrem` returns the
+   located spinodal (`MbwrDensityPath::MetaExtremum`) cleanly.
+5. `src/mbwr.f90:1443` (`extremaSearchIsDiverging`): for `LIQPH`, tests
+   `(prho - prho_old)/drho > dpdrho .and. drho < 0.0`, which holds identically
+   on every convex liquid branch (`d^2P/drho^2 > 0`) by the Mean Value Theorem.
+   Consequently `find_extremum(..., LIQPH)` halves `drho` until exit at
+   `rho_init` (`18.0 mol/L` for `C1` at `185 K, 1.0 MPa`), falsely reporting
+   `found_extrem = .true.` while `dP/drho > 1e6 Pa/(mol/L)`. Native
+   `PreparedMbwrDensity::find_extremum` uses the corrected `<` inequality and
+   converges to the true liquid spinodal (`dP/drho = 0`).
+6. `src/cubic.f90:1094-1098` (`cbCalcPseudo` for `PT`): explicit `! for now`
+   placeholder copies component 1's `(omegaA, omegaB, zcrit)` into the mixture
+   pseudo-critical calculation, breaking component-order permutation invariance
+   (`init_cubic("C1,CO2", "PT")` vs `init_cubic("CO2,C1", "PT")` differ in
+   `Tpc`, `Ppc`, `Zpc`). Native `Cubic::pseudo_critical` solves the exact
+   mixture `(m1, m2)` critical point for both `SW` and `PT` and is invariant
+   under component permutation.
+7. `src/single_phase.f90:706-707` (`TV_CalcFres` on `meos_idealmix`) and
+   `src/single_phase.f90:1091-1098` (`TV_CalcFid`): `TV_CalcFres` aborts with
+   `'Not possible to call Fres as a T-V function for meosNist_mix'`, and
+   `TV_CalcFid` falls into `class default` (`Fideal_mix_SI`) instead of NIST
+   `alpha0`. Native `ThermoModel::fideal_ne_tv` dispatches NIST `alpha0` for
+   `MultiparameterIdealMixture`, while `fres_ne_tv` and `fres_vvv_tv` preserve
+   fail-closed `Error::Unsupported`.
+8. `src/single_phase.f90:727-729` (`TV_CalcFres` `F_VVV`): aborts with
+   `'F_VVV only supported for pure cubical models'` for every non-cubic EOS.
+   Native `ThermoModel::fres_vvv_tv` and `pressure_tv().d2p_dv2` provide
+   analytic third volume derivatives across all 13 TV-capable EOS families
+   (verified against centered finite differences across 27 model/variant
+   configurations), while preserving `Error::Unsupported` for TP-only
+   `LeeKesler` and `MultiparameterIdealMixture`.
+
+See [residual-eos-completion.md](residual-eos-completion.md).

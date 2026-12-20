@@ -1188,6 +1188,50 @@ impl AssociationRdfProvider for MieRdf<'_> {
             },
         })
     }
+
+    fn rdf_volume_third(
+        &self,
+        i: usize,
+        j: usize,
+    ) -> Result<crate::association::AssocRdfVolumeThird> {
+        let model = self.state.model;
+        let idx = i * model.num_components() + j;
+        let r = self.reduced;
+        let owned;
+        let coeffs = match self.state.assoc_t_coeffs.get(idx).and_then(|c| c.as_ref()) {
+            Some(c) => c,
+            None => {
+                owned = AssocTempCoeffs::compute(model, idx, self.state.temperature);
+                &owned
+            }
+        };
+        let r_dd = Dd::from_f64(r);
+        let (mut g, mut gr, mut grr, mut grrr) = (Dd::ZERO, Dd::ZERO, Dd::ZERO, Dd::ZERO);
+        for &bd in &coeffs.b {
+            grrr = grrr.mul(r_dd).add(grr.mul_f64(3.0));
+            grr = grr.mul(r_dd).add(gr.scale2());
+            gr = gr.mul(r_dd).add(g);
+            g = g.mul(r_dd).add(bd);
+        }
+        let g = g.0;
+        let gr = gr.0;
+        let grr = grr.0;
+        let grrr = grrr.0;
+        let rho = self.density;
+        let rv = -r * rho;
+        let rvv = 2.0 * r * rho * rho;
+        let rvvv = -6.0 * r * rho * rho * rho;
+        let g_v = gr * rv;
+        let g_vv = grr * rv * rv + gr * rvv;
+        let g_vvv = grrr * rv * rv * rv + 3.0 * grr * rv * rvv + gr * rvvv;
+        Ok(crate::association::AssocRdfVolumeThird {
+            covol: N_A,
+            g,
+            g_v,
+            g_vv,
+            g_vvv,
+        })
+    }
 }
 
 #[cfg(test)]

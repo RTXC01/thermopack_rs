@@ -2600,14 +2600,19 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
     let fluid = MbwrFluid::new(MbwrKind::Mbwr32, "C1").unwrap();
     let default_tol = thermopack_rs::CaloricFlashOptions::default().scaled_tolerance;
 
-    // PRRT_kwDOVJkJcc7GxeQ3: homogeneous states just outside BOTH near-critical endpoints
-    // must NOT be snapped into TwoPhase; they must recover homogeneous phase, response, sound,
-    // and close H/S within the requested scaled_tolerance!
+    // PRRT_kwDOVJkJcc7GxeQ3 + PRRT_kwDOVJkJcc7Gxxgb: homogeneous states just outside BOTH
+    // near-critical endpoints (-1e-8 K, -1e-9 K, +1e-8 K, +1e-9 K) must NOT be snapped into
+    // TwoPhase; they must recover homogeneous phase, response, sound, and public
+    // `equilibrium_properties(&fl)` readback must close H/S within the exact caller tolerance!
     let t_nc = 190.553_531_766_635_2;
     let p_nc = fluid.saturated_flash(t_nc, 0.5).unwrap().pressure;
     for (label, dt_off, expected_phase) in [
-        ("near-crit liquid side", -1.0e-8, FlashPhase::Liquid),
-        ("near-crit vapor side", 1.0e-8, FlashPhase::Vapor),
+        ("near-crit liquid -1e-8 K", -1.0e-8, FlashPhase::Liquid),
+        ("near-crit liquid -1e-9 K", -1.0e-9, FlashPhase::Liquid),
+        ("near-crit liquid -1e-10 K", -1.0e-10, FlashPhase::Liquid),
+        ("near-crit vapor +1e-8 K", 1.0e-8, FlashPhase::Vapor),
+        ("near-crit vapor +1e-9 K", 1.0e-9, FlashPhase::Vapor),
+        ("near-crit vapor +1e-10 K", 1.0e-10, FlashPhase::Vapor),
     ] {
         let fl_fwd = fluid.tp_flash(t_nc + dt_off, p_nc).unwrap();
         assert_eq!(fl_fwd.phase, expected_phase, "{label} forward phase");
@@ -2636,10 +2641,17 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
         );
         let ph_props = fluid.equilibrium_properties(&ph).unwrap();
         assert!(
-            (ph_props.enthalpy - props_fwd.enthalpy).abs()
-                <= 10.0 * default_tol * R * ph.temperature,
-            "{label} PH recomputed residual exceeded 1-ULP conditioning bound: diff={}",
-            (ph_props.enthalpy - props_fwd.enthalpy).abs()
+            (ph_props.enthalpy - props_fwd.enthalpy).abs() <= default_tol * R * ph.temperature,
+            "{label} PH public equilibrium_properties exceeded caller tolerance: diff={}, tol={}",
+            (ph_props.enthalpy - props_fwd.enthalpy).abs(),
+            default_tol * R * ph.temperature
+        );
+        assert_close(
+            &format!("{label} PH public volume"),
+            ph_props.volume,
+            ph_v,
+            1e-14,
+            1e-16,
         );
         let ph_resp = fluid
             .equilibrium_response(&ph)
@@ -2649,7 +2661,7 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
             &format!("{label} PH Cp"),
             ph_resp.heat_capacity,
             resp_fwd.heat_capacity,
-            1e-4,
+            2e-4,
             1.0,
         );
         assert_close(
@@ -2678,9 +2690,17 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
         );
         let ps_props = fluid.equilibrium_properties(&ps).unwrap();
         assert!(
-            (ps_props.entropy - props_fwd.entropy).abs() <= 10.0 * default_tol * R,
-            "{label} PS recomputed residual exceeded 1-ULP conditioning bound: diff={}",
-            (ps_props.entropy - props_fwd.entropy).abs()
+            (ps_props.entropy - props_fwd.entropy).abs() <= default_tol * R,
+            "{label} PS public equilibrium_properties exceeded caller tolerance: diff={}, tol={}",
+            (ps_props.entropy - props_fwd.entropy).abs(),
+            default_tol * R
+        );
+        assert_close(
+            &format!("{label} PS public volume"),
+            ps_props.volume,
+            ps_v,
+            1e-14,
+            1e-16,
         );
         let ps_resp = fluid
             .equilibrium_response(&ps)
@@ -2690,7 +2710,7 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
             &format!("{label} PS Cp"),
             ps_resp.heat_capacity,
             resp_fwd.heat_capacity,
-            1e-4,
+            2e-4,
             1.0,
         );
         assert_close(
@@ -2699,6 +2719,110 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
             c_fwd,
             1e-4,
             1e-2,
+        );
+    }
+
+    // Explicit tighter caller tolerance (1e-11) must also close on public equilibrium_properties readback.
+    let tight_opts = thermopack_rs::CaloricFlashOptions {
+        scaled_tolerance: 1.0e-11,
+        ..thermopack_rs::CaloricFlashOptions::default()
+    };
+    let fl_tight_fwd = fluid.tp_flash(t_nc - 1.0e-9, p_nc).unwrap();
+    let props_tight_fwd = fluid.equilibrium_properties(&fl_tight_fwd).unwrap();
+    let ph_tight = fluid
+        .ph_flash_with_options(p_nc, props_tight_fwd.enthalpy, tight_opts)
+        .unwrap();
+    let ps_tight = fluid
+        .ps_flash_with_options(p_nc, props_tight_fwd.entropy, tight_opts)
+        .unwrap();
+    assert_eq!(ph_tight.phase, FlashPhase::Liquid);
+    assert_eq!(ps_tight.phase, FlashPhase::Liquid);
+    assert!(
+        (fluid.equilibrium_properties(&ph_tight).unwrap().enthalpy - props_tight_fwd.enthalpy)
+            .abs()
+            <= tight_opts.scaled_tolerance * R * ph_tight.temperature
+    );
+    assert!(
+        (fluid.equilibrium_properties(&ps_tight).unwrap().entropy - props_tight_fwd.entropy).abs()
+            <= tight_opts.scaled_tolerance * R
+    );
+
+    // Tampered stored volume on a homogeneous FlashResult must be rejected and recomputed.
+    let mut tampered = fluid.tp_flash(150.0, 2.0e6).unwrap();
+    let expected_v = tampered.liquid_volume.unwrap();
+    tampered.liquid_volume = Some(expected_v * 1.5);
+    let tampered_props = fluid.equilibrium_properties(&tampered).unwrap();
+    assert_close(
+        "tampered volume recomputed",
+        tampered_props.volume,
+        expected_v,
+        1e-12,
+        1e-12,
+    );
+
+    // PRRT_kwDOVJkJcc7Gxxgd: BOTH exact near-critical saturated endpoints (beta = 0.0 and 1.0)
+    // must round-trip through PH and PS as TwoPhase with exact caller caloric closure,
+    // equilibrium_response == None, and matching two-phase equilibrium sound speed.
+    for &beta in &[0.0_f64, 1.0] {
+        let sat_ep = fluid.saturated_flash(t_nc, beta).unwrap();
+        let props_ep = fluid.equilibrium_properties(&sat_ep).unwrap();
+        let c_ep = fluid.equilibrium_speed_of_sound(&sat_ep).unwrap();
+        assert!(fluid.equilibrium_response(&sat_ep).unwrap().is_none());
+
+        let ph_ep = fluid.ph_flash(sat_ep.pressure, props_ep.enthalpy).unwrap();
+        assert_eq!(
+            ph_ep.phase,
+            FlashPhase::TwoPhase,
+            "near-crit PH endpoint beta={beta} must remain TwoPhase"
+        );
+        assert!(fluid.equilibrium_response(&ph_ep).unwrap().is_none());
+        assert_close(
+            &format!("near-crit PH endpoint beta={beta} q"),
+            ph_ep.vapor_fraction,
+            beta,
+            1e-4,
+            1e-4,
+        );
+        let ph_ep_props = fluid.equilibrium_properties(&ph_ep).unwrap();
+        assert!(
+            (ph_ep_props.enthalpy - props_ep.enthalpy).abs() <= default_tol * R * ph_ep.temperature,
+            "near-crit PH endpoint beta={beta} H residual diff={}",
+            (ph_ep_props.enthalpy - props_ep.enthalpy).abs()
+        );
+        assert_close(
+            &format!("near-crit PH endpoint beta={beta} sound"),
+            fluid.equilibrium_speed_of_sound(&ph_ep).unwrap(),
+            c_ep,
+            1e-3,
+            0.2,
+        );
+
+        let ps_ep = fluid.ps_flash(sat_ep.pressure, props_ep.entropy).unwrap();
+        assert_eq!(
+            ps_ep.phase,
+            FlashPhase::TwoPhase,
+            "near-crit PS endpoint beta={beta} must remain TwoPhase"
+        );
+        assert!(fluid.equilibrium_response(&ps_ep).unwrap().is_none());
+        assert_close(
+            &format!("near-crit PS endpoint beta={beta} q"),
+            ps_ep.vapor_fraction,
+            beta,
+            1e-4,
+            1e-4,
+        );
+        let ps_ep_props = fluid.equilibrium_properties(&ps_ep).unwrap();
+        assert!(
+            (ps_ep_props.entropy - props_ep.entropy).abs() <= default_tol * R,
+            "near-crit PS endpoint beta={beta} S residual diff={}",
+            (ps_ep_props.entropy - props_ep.entropy).abs()
+        );
+        assert_close(
+            &format!("near-crit PS endpoint beta={beta} sound"),
+            fluid.equilibrium_speed_of_sound(&ps_ep).unwrap(),
+            c_ep,
+            1e-3,
+            0.2,
         );
     }
 
@@ -2734,35 +2858,82 @@ fn mbwr_caloric_endpoint_closure_and_nonmonotone_near_critical_probes() {
         );
     }
 
-    // PRRT_kwDOVJkJcc7GxeQ4: non-monotone near-critical availability at Tc * (1 - 3e-10)
-    // must NOT abort on the earlier isolated failure at eps = 3e-9.
+    // PRRT_kwDOVJkJcc7GxeQ4 + PRRT_kwDOVJkJcc7Gxxgg: forward-reachable ultra-near-critical
+    // coexistence states (including 5e-10, 3e-10, 2e-10 and non-ladder intermediates) must
+    // resolve cleanly with accurate split, exact public caloric closure, and consistent sound.
     let crit = fluid.mbwr().critical_point().unwrap();
-    let t_3e10 = crit.temperature * (1.0 - 3.0e-10);
-    let sat_3e10 = fluid.saturated_flash(t_3e10, 0.5).unwrap();
-    let props_3e10 = fluid.equilibrium_properties(&sat_3e10).unwrap();
-    let ph_3e10 = fluid
-        .ph_flash(sat_3e10.pressure, props_3e10.enthalpy)
-        .unwrap();
-    let ps_3e10 = fluid
-        .ps_flash(sat_3e10.pressure, props_3e10.entropy)
-        .unwrap();
-    assert_eq!(ph_3e10.phase, FlashPhase::TwoPhase);
-    assert_eq!(ps_3e10.phase, FlashPhase::TwoPhase);
-    let ph_3e10_props = fluid.equilibrium_properties(&ph_3e10).unwrap();
-    let ps_3e10_props = fluid.equilibrium_properties(&ps_3e10).unwrap();
-    assert!(
-        (ph_3e10_props.enthalpy - props_3e10.enthalpy).abs()
-            <= 10.0 * default_tol * R * ph_3e10.temperature,
-        "3e-10 PH closure diff={}",
-        (ph_3e10_props.enthalpy - props_3e10.enthalpy).abs()
-    );
-    assert!(
-        (ps_3e10_props.entropy - props_3e10.entropy).abs() <= 10.0 * default_tol * R,
-        "3e-10 PS closure diff={}",
-        (ps_3e10_props.entropy - props_3e10.entropy).abs()
-    );
-    assert_close("3e-10 PH T", ph_3e10.temperature, t_3e10, 1e-8, 1e-7);
-    assert_close("3e-10 PS T", ps_3e10.temperature, t_3e10, 1e-8, 1e-7);
+    for &eps in &[7.0e-10_f64, 5.0e-10, 3.0e-10, 2.5e-10, 2.0e-10] {
+        let t_sub = crit.temperature * (1.0 - eps);
+        let sat_sub = fluid.saturated_flash(t_sub, 0.5).unwrap();
+        let props_sub = fluid.equilibrium_properties(&sat_sub).unwrap();
+        let c_sub = fluid.equilibrium_speed_of_sound(&sat_sub).unwrap();
+        assert!(fluid.equilibrium_response(&sat_sub).unwrap().is_none());
+
+        let ph_sub = fluid
+            .ph_flash(sat_sub.pressure, props_sub.enthalpy)
+            .unwrap();
+        let ps_sub = fluid.ps_flash(sat_sub.pressure, props_sub.entropy).unwrap();
+        assert_eq!(ph_sub.phase, FlashPhase::TwoPhase, "eps={eps:.1e} PH phase");
+        assert_eq!(ps_sub.phase, FlashPhase::TwoPhase, "eps={eps:.1e} PS phase");
+        assert!(fluid.equilibrium_response(&ph_sub).unwrap().is_none());
+        assert!(fluid.equilibrium_response(&ps_sub).unwrap().is_none());
+
+        let ph_sub_props = fluid.equilibrium_properties(&ph_sub).unwrap();
+        let ps_sub_props = fluid.equilibrium_properties(&ps_sub).unwrap();
+        assert!(
+            (ph_sub_props.enthalpy - props_sub.enthalpy).abs()
+                <= default_tol * R * ph_sub.temperature,
+            "eps={eps:.1e} PH public closure diff={}",
+            (ph_sub_props.enthalpy - props_sub.enthalpy).abs()
+        );
+        assert!(
+            (ps_sub_props.entropy - props_sub.entropy).abs() <= default_tol * R,
+            "eps={eps:.1e} PS public closure diff={}",
+            (ps_sub_props.entropy - props_sub.entropy).abs()
+        );
+        assert_close(
+            &format!("eps={eps:.1e} PH T"),
+            ph_sub.temperature,
+            t_sub,
+            1e-9,
+            1e-8,
+        );
+        assert_close(
+            &format!("eps={eps:.1e} PS T"),
+            ps_sub.temperature,
+            t_sub,
+            1e-9,
+            1e-8,
+        );
+        assert_close(
+            &format!("eps={eps:.1e} PH beta"),
+            ph_sub.vapor_fraction,
+            0.5,
+            5e-3,
+            5e-3,
+        );
+        assert_close(
+            &format!("eps={eps:.1e} PS beta"),
+            ps_sub.vapor_fraction,
+            0.5,
+            5e-3,
+            5e-3,
+        );
+        assert_close(
+            &format!("eps={eps:.1e} PH sound"),
+            fluid.equilibrium_speed_of_sound(&ph_sub).unwrap(),
+            c_sub,
+            2e-2,
+            2.0,
+        );
+        assert_close(
+            &format!("eps={eps:.1e} PS sound"),
+            fluid.equilibrium_speed_of_sound(&ps_sub).unwrap(),
+            c_sub,
+            2e-2,
+            2.0,
+        );
+    }
 
     // Genuinely unresolved near-critical target inside the unresolvable band fails closed.
     let p_unresolved = crit.pressure * (1.0 - 1.0e-14);

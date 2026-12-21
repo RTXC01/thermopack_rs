@@ -62,22 +62,35 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
   - Preserves fail-closed `Error::Unsupported` on `fres_ne_tv` and
     `fres_vvv_tv` (matching upstream `TV_CalcFres`).
 - **MBWR completion** — `rust/src/mbwr.rs`, `rust/src/mbwr_density.rs`,
-  `rust/src/mbwr_initialization.rs`, `rust/src/mbwr_caloric.rs`,
-  `rust/src/mbwr_caloric/mbwr_flash.rs`,
+  `rust/src/mbwr_initialization.rs`, `rust/src/mbwr_equilibrium/coexistence.rs`,
+  `rust/src/mbwr_caloric.rs`, `rust/src/mbwr_caloric/mbwr_flash.rs`,
   `rust/src/mbwr_caloric/mbwr_response.rs`:
+  - Near-critical Maxwell equal-area refinement in `coexistence.rs` (16-point
+    Gauss–Legendre integral $\int_{\rho_v}^{\rho_l}(P(T,\rho)-P)/\rho^2\,d\rho$
+    in linear pressure whenever the spinodal loop is narrow `< 1e-3 * P` and
+    density span `< 0.25 * rho_v`, leaving ordinary temperatures untouched),
+    eliminating direct `mu_l - mu_v` cancellation noise near `Tc` so coexistence
+    pressure and endpoint enthalpies/entropies remain smooth down to
+    `Tc * (1 - 2e-10)` while failing closed when the spinodal loop collapses
+    into pressure roundoff.
   - Model-specific pure flashes (`tp_flash`, `saturated_flash`, `ph_flash`,
     `ps_flash`, `uv_flash`, `sv_flash`, `equilibrium_tv`) reusing qualified
-    MBWR coexistence and caloric kernels, with non-monotone near-critical upper
-    saturation bracketing (`eps` down to `1e-11`, skipping isolated failed
-    coexistence solves such as `eps = 3e-9` so `Tc * (1 - 3e-10)` resolves,
-    plus Clapeyron extrapolation, resilient interior bracketing, and
-    Clapeyron-Newton polishing), certified homogeneous fallback outside any
-    unresolved near-critical saturation band, coupled 2D `(ln T, ln rho)`
-    homogeneous refinement near steep critical isobars, and strict caloric
-    residual certification (`options.scaled_tolerance * cal_scale`) before
-    accepting any clamped saturated endpoint (`beta = 0.0` or `1.0`) so
-    neighboring homogeneous states (e.g. `T_sat ± 1e-8 K`) are never
-    reclassified off-target.
+    MBWR coexistence and caloric kernels, with resilient near-critical upper
+    saturation bracketing (non-monotone ladder down to `1e-11`, local stencil
+    around Clapeyron extrapolation, denser interior probes, Clapeyron-Newton
+    polishing, and conditioning-aware pressure acceptance bounded by both
+    `2e-11 * P` and `1e-2 * (rho_l - rho_v) * min((dP/drho)_l, (dP/drho)_v)`),
+    certified homogeneous fallback outside any unresolved near-critical
+    saturation band, coupled 2D `(ln T, ln rho)` homogeneous refinement with
+    shared validated homogeneous volume readback across `equilibrium_properties`,
+    `equilibrium_response`, and `equilibrium_speed_of_sound` (rejecting
+    tampered, unstable, off-branch, or out-of-domain stored volumes), and
+    coexistence endpoint refinement with strict caller caloric residual
+    certification (`options.scaled_tolerance * cal_scale`) so exact saturated
+    endpoints (`beta = 0.0` and `1.0`, including near-critical) retain
+    `TwoPhase` identity while neighboring homogeneous states (`±1e-8 K`,
+    `±1e-9 K`, `±1e-10 K`) remain homogeneous and close public readback within
+    the requested tolerance.
   - Equilibrium TP response (`equilibrium_response`) and equilibrium speed of
     sound (`equilibrium_speed_of_sound` physical + `baseline_equilibrium_speed_of_sound`).
   - Physical SI `Mbwr::stable_density` filtering every legacy candidate for
@@ -185,11 +198,15 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     agreement across all direct and selective routes for
     `MultiparameterIdealMixture`.
   - MBWR `TP`/`PH`/`PS`/`UV`/`SV`/equilibrium-`TV` round-trips, near-critical
-    latent (`190.5535317666352 K` and non-monotone `Tc * (1 - 3e-10)`),
+    latent (`190.5535317666352 K` including exact `beta = 0.0` and `1.0`
+    endpoints, plus `Tc * (1 - eps)` for `eps in {7e-10, 5e-10, 3e-10, 2.5e-10, 2e-10}`
+    verifying phase split, public readback closure, and acoustic consistency),
     near-`Pc` homogeneous (`250 K, 4,598,869.97 Pa`), both sides of both
-    near-critical (`±1e-8 K`) and ordinary (`150 K ± 1e-5 K`) saturated
-    endpoints verifying strict caloric closure and phase/response/sound
-    preservation, unresolved-band fail-closed rejection, isentropic FD for
+    near-critical (`±1e-8 K`, `±1e-9 K`, `±1e-10 K`) and ordinary (`150 K ± 1e-5 K`)
+    saturated endpoints verifying exact caller caloric tolerance on public
+    `equilibrium_properties` readback, tampered stored-volume rejection, and
+    phase/response/sound preservation, unresolved-band fail-closed rejection
+    (`Pc * (1 - 1e-14)`), isentropic FD for
     homogeneous & two-phase speed of sound, physical bounded-fallback vs
     baseline `stable_density` (`C3` 407 K / 100 MPa and `N2` 139 K / 100 MPa),
     certified vapor & liquid `find_extremum` & `density_meta_extrem` (including

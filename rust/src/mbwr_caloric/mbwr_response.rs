@@ -1,7 +1,7 @@
 //! Native equilibrium response and acoustic properties for pure MBWR fluids.
 //! Copyright thermotools and Contributors. Apache-2.0.
 
-use super::mbwr_flash::validate_pure_flash;
+use super::mbwr_flash::{validate_pure_flash, validated_homogeneous_volume};
 use super::*;
 use crate::caloric::EquilibriumResponse;
 use crate::{FlashPhase, FlashResult, Phase, Saturation};
@@ -31,7 +31,7 @@ impl MbwrFluid {
             validate_coexistence(sat, flash)?;
             return Ok(None);
         }
-        let v = homogeneous_volume(&eq, flash)?;
+        let v = validated_homogeneous_volume(self.mbwr(), &eq, flash)?;
         let st = self.prepare(flash.temperature)?.caloric_tv(v, 1.0)?;
         let Some(cp) = st.heat_capacity_p else {
             return Ok(None);
@@ -72,7 +72,7 @@ impl MbwrFluid {
         let prep = self.prepare(t)?;
         let eq = self.mbwr().prepare_equilibrium(t, max_density)?;
         if flash.phase != FlashPhase::TwoPhase {
-            let v = homogeneous_volume(&eq, flash)?;
+            let v = validated_homogeneous_volume(self.mbwr(), &eq, flash)?;
             return prep
                 .caloric_tv(v, 1.0)?
                 .speed_of_sound
@@ -242,17 +242,6 @@ fn phase_equilibrium_cv(prep: &PreparedMbwrFluid<'_>, slope: f64, volume: f64) -
     } else {
         Err(Error::NoPhysicalRoot)
     }
-}
-
-fn homogeneous_volume(eq: &crate::MbwrEquilibrium<'_>, flash: &FlashResult) -> Result<f64> {
-    let phase = match flash.phase {
-        FlashPhase::Liquid => Phase::Liquid,
-        FlashPhase::Vapor => Phase::Vapor,
-        FlashPhase::Single => Phase::MinimumGibbs,
-        FlashPhase::TwoPhase => unreachable!(),
-    };
-    eq.volume(flash.pressure, phase)
-        .or_else(|_| eq.volume(flash.pressure, Phase::MinimumGibbs))
 }
 
 fn validate_coexistence(sat: Saturation, flash: &FlashResult) -> Result<()> {

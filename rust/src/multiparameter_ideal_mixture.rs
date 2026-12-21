@@ -426,7 +426,7 @@ impl MultiparameterIdealMixture {
     /// positive mole numbers `moles`.
     ///
     /// Supports `Phase::Liquid`, `Phase::Vapor`, and `Phase::MinimumGibbs`
-    /// (which compares converged liquid and vapor total Gibbs energy).
+    /// (which compares the residual Gibbs energies of the two branches).
     pub fn total_tp(
         &self,
         temperature: f64,
@@ -434,26 +434,17 @@ impl MultiparameterIdealMixture {
         moles: &[f64],
         phase: Phase,
     ) -> Result<MultiparameterIdealMixtureTotalState> {
-        positive(temperature, "temperature")?;
-        positive(pressure, "pressure")?;
-        if moles.len() != self.components.len() {
-            return Err(Error::InvalidInput(
-                "mole-number length does not match components",
-            ));
-        }
-        if moles.iter().any(|x| !x.is_finite() || *x < 0.) {
-            return Err(Error::InvalidInput(
-                "mole numbers must be finite and nonnegative",
-            ));
-        }
-        let total_moles: f64 = moles.iter().sum();
-        positive(total_moles, "total moles")?;
-        if phase == Phase::MinimumGibbs {
-            let decision =
-                self.resolve_min_gibbs_decision(temperature, pressure, moles, total_moles)?;
-            return self.total_tp_phase(temperature, pressure, moles, total_moles, decision.phase);
-        }
-        self.total_tp_phase(temperature, pressure, moles, total_moles, phase)
+        let total_moles = self.validate_moles(temperature, pressure, moles)?;
+        let (decision, points) =
+            self.select_component_points(temperature, pressure, moles, total_moles, phase)?;
+        self.total_tp_phase(
+            temperature,
+            pressure,
+            moles,
+            total_moles,
+            decision.phase,
+            points.as_deref(),
+        )
     }
 }
 
@@ -461,11 +452,11 @@ impl MultiparameterIdealMixture {
 /// selective `ThermoModel` facade routes (`volume_tp_value`, `zfac`,
 /// `specific_volume`, `thermo`, `enthalpy`, `entropy`, `gibbs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MinGibbsDecision {
+struct MinGibbsDecision {
     /// Physical phase branch selected (`Phase::Liquid` or `Phase::Vapor`).
-    pub(crate) phase: Phase,
+    phase: Phase,
     /// True when liquid and vapor collapse to the same single root (`v_liq ≈ v_vap`).
-    pub(crate) single_root: bool,
+    single_root: bool,
 }
 
 /// Shared dimensionless Gibbs comparison and tie rule:
@@ -546,15 +537,17 @@ impl ComponentResidualPoint {
     }
 }
 
+type PreparedComponent<'a> = (
+    ComponentResidualPoint,
+    crate::multiparameter::PreparedMultiparameter<'a>,
+);
+
 fn eval_component_residual(
     model: &Multiparameter,
     temperature: f64,
     pressure: f64,
     phase: Phase,
-) -> Result<(
-    ComponentResidualPoint,
-    crate::multiparameter::PreparedMultiparameter<'_>,
-)> {
+) -> Result<PreparedComponent<'_>> {
     let rgas = model.gas_constant();
     let prep = model.prepare(temperature)?;
     let volume = prep.volume(pressure, phase)?;
@@ -592,59 +585,85 @@ fn eval_component_residual(
 }
 
 impl MultiparameterIdealMixture {
-    pub(crate) fn resolve_min_gibbs_decision(
+    fn resolve_min_gibbs_decision<'a>(
+        &'a self,
+        temperature: f64,
+        pressure: f64,
+        moles: &[f64],
+        total_moles: f64,
+        points: Option<&mut [Vec<PreparedComponent<'a>>; 2]>,
+    ) -> Result<MinGibbsDecision> {
+        let evaluate = |phase, mut points: Option<&mut Vec<_>>| -> Result<(f64, f64)> {
+            let mut gibbs = 0.0;
+            let mut volume = 0.0;
+            for (model, &ni) in self.components.iter().zip(moles) {
+                let (point, prepared) =
+                    eval_component_residual(model, temperature, pressure, phase)?;
+                let xi = ni / total_moles;
+                gibbs += xi * point.ln_phi();
+                volume += xi * point.volume;
+                if let Some(states) = &mut points {
+                    states.push((point, prepared));
+                }
+            }
+            Ok((gibbs, volume))
+        };
+        let (liquid_points, vapor_points) = match points {
+            Some([liquid, vapor]) => (Some(liquid), Some(vapor)),
+            None => (None, None),
+        };
+        let liquid = evaluate(Phase::Liquid, liquid_points);
+        let vapor = evaluate(Phase::Vapor, vapor_points);
+        match (liquid, vapor) {
+            (Ok((g_liq, v_liq)), Ok((g_vap, v_vap))) => {
+                Ok(choose_min_gibbs_decision(g_liq, g_vap, v_liq, v_vap))
+            }
+            (Ok(_), Err(_)) => Ok(MinGibbsDecision {
+                phase: Phase::Liquid,
+                single_root: false,
+            }),
+            (Err(_), Ok(_)) => Ok(MinGibbsDecision {
+                phase: Phase::Vapor,
+                single_root: false,
+            }),
+            (Err(_), Err(_)) => Err(Error::NotConverged(
+                "multiparameter ideal-mixture component root is not stable and pressure-closing",
+            )),
+        }
+    }
+
+    fn select_component_points(
         &self,
         temperature: f64,
         pressure: f64,
         moles: &[f64],
         total_moles: f64,
-    ) -> Result<MinGibbsDecision> {
-        let mut g_liq = 0.0;
-        let mut v_liq = 0.0;
-        let mut liq_ok = true;
-        for (model, &ni) in self.components.iter().zip(moles) {
-            match eval_component_residual(model, temperature, pressure, Phase::Liquid) {
-                Ok((pt, _)) => {
-                    let xi = ni / total_moles;
-                    g_liq += xi * pt.ln_phi();
-                    v_liq += xi * pt.volume;
-                }
-                Err(_) => {
-                    liq_ok = false;
-                    break;
-                }
-            }
+        phase: Phase,
+    ) -> Result<(MinGibbsDecision, Option<Vec<PreparedComponent<'_>>>)> {
+        if phase != Phase::MinimumGibbs {
+            return Ok((
+                MinGibbsDecision {
+                    phase,
+                    single_root: false,
+                },
+                None,
+            ));
         }
-        let mut g_vap = 0.0;
-        let mut v_vap = 0.0;
-        let mut vap_ok = true;
-        for (model, &ni) in self.components.iter().zip(moles) {
-            match eval_component_residual(model, temperature, pressure, Phase::Vapor) {
-                Ok((pt, _)) => {
-                    let xi = ni / total_moles;
-                    g_vap += xi * pt.ln_phi();
-                    v_vap += xi * pt.volume;
-                }
-                Err(_) => {
-                    vap_ok = false;
-                    break;
-                }
-            }
-        }
-        match (liq_ok, vap_ok) {
-            (true, true) => Ok(choose_min_gibbs_decision(g_liq, g_vap, v_liq, v_vap)),
-            (true, false) => Ok(MinGibbsDecision {
-                phase: Phase::Liquid,
-                single_root: false,
-            }),
-            (false, true) => Ok(MinGibbsDecision {
-                phase: Phase::Vapor,
-                single_root: false,
-            }),
-            (false, false) => Err(Error::NotConverged(
-                "multiparameter ideal-mixture component root is not stable and pressure-closing",
-            )),
-        }
+        let mut points = std::array::from_fn(|_| Vec::with_capacity(self.components.len()));
+        let decision = self.resolve_min_gibbs_decision(
+            temperature,
+            pressure,
+            moles,
+            total_moles,
+            Some(&mut points),
+        )?;
+        let [liquid, vapor] = points;
+        let selected = if decision.phase == Phase::Liquid {
+            liquid
+        } else {
+            vapor
+        };
+        Ok((decision, Some(selected)))
     }
 
     fn resolve_min_gibbs_phase(
@@ -655,7 +674,7 @@ impl MultiparameterIdealMixture {
         total_moles: f64,
     ) -> Result<Phase> {
         Ok(self
-            .resolve_min_gibbs_decision(temperature, pressure, moles, total_moles)?
+            .resolve_min_gibbs_decision(temperature, pressure, moles, total_moles, None)?
             .phase)
     }
 
@@ -793,19 +812,19 @@ impl MultiparameterIdealMixture {
         phase: Phase,
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, f64, Phase, bool)> {
         let total = self.validate_moles(temperature, pressure, moles)?;
-        let (resolved, single_root) = if phase == Phase::MinimumGibbs {
-            let dec = self.resolve_min_gibbs_decision(temperature, pressure, moles, total)?;
-            (dec.phase, dec.single_root)
-        } else {
-            (phase, false)
-        };
+        let (decision, points) =
+            self.select_component_points(temperature, pressure, moles, total, phase)?;
         let nc = self.components.len();
         let mut ln_phi = Vec::with_capacity(nc);
         let mut dt = Vec::with_capacity(nc);
         let mut dp = Vec::with_capacity(nc);
         let mut v_sum = 0.0;
-        for (model, &ni) in self.components.iter().zip(moles) {
-            let (pt, _) = eval_component_residual(model, temperature, pressure, resolved)?;
+        for (i, (model, &ni)) in self.components.iter().zip(moles).enumerate() {
+            let pt = if let Some(points) = &points {
+                points[i].0
+            } else {
+                eval_component_residual(model, temperature, pressure, decision.phase)?.0
+            };
             let h_r = pt.h_res(temperature, pressure);
             let lp = pt.ln_phi();
             let lp_t = -h_r / (pt.rgas * temperature * temperature);
@@ -818,7 +837,14 @@ impl MultiparameterIdealMixture {
             dp.push(lp_p);
             v_sum += ni * pt.volume;
         }
-        Ok((ln_phi, dt, dp, v_sum / total, resolved, single_root))
+        Ok((
+            ln_phi,
+            dt,
+            dp,
+            v_sum / total,
+            decision.phase,
+            decision.single_root,
+        ))
     }
 
     /// Lightweight molar/extensive enthalpy and `(T, P, n)` derivatives.
@@ -978,6 +1004,7 @@ impl MultiparameterIdealMixture {
         moles: &[f64],
         total_moles: f64,
         phase: Phase,
+        points: Option<&[PreparedComponent<'_>]>,
     ) -> Result<MultiparameterIdealMixtureTotalState> {
         let nc = self.components.len();
         let mole_fractions: Vec<f64> = moles.iter().map(|&n| n / total_moles).collect();
@@ -1022,7 +1049,13 @@ impl MultiparameterIdealMixture {
         for (i, model) in self.components.iter().enumerate() {
             let ni = moles[i];
             let xi = mole_fractions[i];
-            let (pt, prep) = eval_component_residual(model, temperature, pressure, phase)?;
+            let evaluated;
+            let (pt, prep) = if let Some(points) = points {
+                &points[i]
+            } else {
+                evaluated = eval_component_residual(model, temperature, pressure, phase)?;
+                &evaluated
+            };
             let id = prep.ideal_jet(pt.volume)?;
 
             let v_t = pt.v_t();

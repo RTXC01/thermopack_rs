@@ -227,6 +227,14 @@ impl MbwrEquilibrium<'_> {
         explicit_window: bool,
     ) -> Result<(Saturation, f64, f64)> {
         let rt = R * self.prepared.temperature;
+        // Reject near-critical loops whose entire spinodal pressure span is not
+        // well above f64 pressure-polynomial roundoff (~10 * EPSILON * P), so
+        // coexistence endpoints and phase splits cannot drift into noise.
+        if loop_width <= 128.0 * f64::EPSILON * hi {
+            return Err(Error::NotConverged(
+                "MBWR coexistence pressure roundoff before chemical-potential closure",
+            ));
+        }
         let residual = |p: f64| -> Result<(f64, f64, f64)> {
             let rv = self.root(p, vapor)?;
             let rl = self.root(p, liquid)?;
@@ -276,8 +284,8 @@ impl MbwrEquilibrium<'_> {
             let dv = 1.0 / rv - 1.0 / rl;
             let dp_est = (f * rt / dv).abs();
             let tol_mu = 2e-12 * phase_gap.max(1e-8);
-            let tol_p = (1e-6 * loop_width).max(4.0 * f64::EPSILON * p);
-            let well_conditioned = dp_est <= 0.05 * loop_width;
+            let tol_p = 4.0 * f64::EPSILON * p;
+            let well_conditioned = dp_est <= 0.02 * loop_width;
             if f.abs() <= tol_mu && dp_est <= tol_p && well_conditioned {
                 return Ok((self.saturation_at(p, q)?, rv, rl));
             }

@@ -3136,3 +3136,201 @@ fn meos_ideal_mixture_canonical_min_gibbs_decision_near_coexistence() {
         thermopack_rs::eosdata::PhaseFlag::Single
     );
 }
+
+#[test]
+fn mbwr_near_critical_endpoint_conditioning_and_multifluid_roundtrips() {
+    let default_tol = thermopack_rs::CaloricFlashOptions::default().scaled_tolerance;
+    let c1 = MbwrFluid::new(MbwrKind::Mbwr32, "C1").unwrap();
+    let crit = c1.mbwr().critical_point().unwrap();
+
+    // Exact near-critical saturated endpoints across the full conditioning range
+    // (including Round 4 reproductions at 2e-6, 1e-6, 1e-7, 6e-10, 1.8e-10, 1.6e-10
+    // and ULP neighbors around 190.5535317666352 K) must remain TwoPhase with
+    // exact public caloric closure, response == None, and consistent sound speed.
+    let named = 190.553_531_766_635_2_f64;
+    let mut c1_temps: Vec<(&'static str, f64)> = (-4_i64..=4)
+        .map(|k| {
+            (
+                "named-ulp",
+                f64::from_bits(named.to_bits().wrapping_add_signed(k)),
+            )
+        })
+        .collect();
+    for &(label, eps) in &[
+        ("2e-6", 2.0e-6_f64),
+        ("1e-6", 1.0e-6),
+        ("1e-7", 1.0e-7),
+        ("6e-10", 6.0e-10),
+        ("5e-10", 5.0e-10),
+        ("3e-10", 3.0e-10),
+        ("2e-10", 2.0e-10),
+        ("1.8e-10", 1.8e-10),
+        ("1.6e-10", 1.6e-10),
+    ] {
+        c1_temps.push((label, crit.temperature * (1.0 - eps)));
+    }
+    for (label, t) in c1_temps {
+        for &q in &[0.0_f64, 1.0] {
+            let sat = c1.saturated_flash(t, q).unwrap();
+            let props = c1.equilibrium_properties(&sat).unwrap();
+            let c_fwd = c1.equilibrium_speed_of_sound(&sat).unwrap();
+            assert!(c1.equilibrium_response(&sat).unwrap().is_none());
+
+            let ph = c1.ph_flash(sat.pressure, props.enthalpy).unwrap();
+            assert_eq!(ph.phase, FlashPhase::TwoPhase, "C1 {label} q={q} PH phase");
+            assert!(c1.equilibrium_response(&ph).unwrap().is_none());
+            assert_close(
+                &format!("C1 {label} q={q} PH beta"),
+                ph.vapor_fraction,
+                q,
+                2e-2,
+                2e-2,
+            );
+            let ph_props = c1.equilibrium_properties(&ph).unwrap();
+            assert!(
+                (ph_props.enthalpy - props.enthalpy).abs() <= default_tol * R * ph.temperature,
+                "C1 {label} q={q} PH public H closure diff={}",
+                (ph_props.enthalpy - props.enthalpy).abs()
+            );
+            assert_close(
+                &format!("C1 {label} q={q} PH sound"),
+                c1.equilibrium_speed_of_sound(&ph).unwrap(),
+                c_fwd,
+                2e-2,
+                2.0,
+            );
+
+            let ps = c1.ps_flash(sat.pressure, props.entropy).unwrap();
+            assert_eq!(ps.phase, FlashPhase::TwoPhase, "C1 {label} q={q} PS phase");
+            assert!(c1.equilibrium_response(&ps).unwrap().is_none());
+            assert_close(
+                &format!("C1 {label} q={q} PS beta"),
+                ps.vapor_fraction,
+                q,
+                2e-2,
+                2e-2,
+            );
+            let ps_props = c1.equilibrium_properties(&ps).unwrap();
+            assert!(
+                (ps_props.entropy - props.entropy).abs() <= default_tol * R,
+                "C1 {label} q={q} PS public S closure diff={}",
+                (ps_props.entropy - props.entropy).abs()
+            );
+            assert_close(
+                &format!("C1 {label} q={q} PS sound"),
+                c1.equilibrium_speed_of_sound(&ps).unwrap(),
+                c_fwd,
+                2e-2,
+                2.0,
+            );
+        }
+    }
+
+    // Neighboring genuinely homogeneous states just outside Tc*(1 - 2e-6) must stay homogeneous.
+    let t_2e6 = crit.temperature * (1.0 - 2.0e-6);
+    let p_2e6 = c1.saturated_flash(t_2e6, 0.5).unwrap().pressure;
+    for (label, dt, expected_phase) in [
+        ("2e-6 subcooled liquid", -1.0e-8, FlashPhase::Liquid),
+        ("2e-6 superheated vapor", 1.0e-8, FlashPhase::Vapor),
+    ] {
+        let fl = c1.tp_flash(t_2e6 + dt, p_2e6).unwrap();
+        let props = c1.equilibrium_properties(&fl).unwrap();
+        let c_fwd = c1.equilibrium_speed_of_sound(&fl).unwrap();
+        let ph = c1.ph_flash(p_2e6, props.enthalpy).unwrap();
+        let ps = c1.ps_flash(p_2e6, props.entropy).unwrap();
+        assert_eq!(ph.phase, expected_phase, "{label} PH phase");
+        assert_eq!(ps.phase, expected_phase, "{label} PS phase");
+        assert!(c1.equilibrium_response(&ph).unwrap().is_some());
+        assert!(c1.equilibrium_response(&ps).unwrap().is_some());
+        assert!(
+            (c1.equilibrium_properties(&ph).unwrap().enthalpy - props.enthalpy).abs()
+                <= default_tol * R * ph.temperature
+        );
+        assert!(
+            (c1.equilibrium_properties(&ps).unwrap().entropy - props.entropy).abs()
+                <= default_tol * R
+        );
+        assert_close(
+            &format!("{label} PH sound"),
+            c1.equilibrium_speed_of_sound(&ph).unwrap(),
+            c_fwd,
+            1e-4,
+            1e-2,
+        );
+        assert_close(
+            &format!("{label} PS sound"),
+            c1.equilibrium_speed_of_sound(&ps).unwrap(),
+            c_fwd,
+            1e-4,
+            1e-2,
+        );
+    }
+
+    // Noise-dominated ultra-near-critical loops (loop_width <= 128 * EPSILON * P) must fail closed
+    // rather than accepting an unconditioned coexistence split.
+    let max_rho = c1.default_maximum_density().unwrap();
+    for &eps in &[7.0e-11_f64, 4.0e-11] {
+        assert!(
+            c1.saturation_pressure(crit.temperature * (1.0 - eps), max_rho)
+                .is_err(),
+            "eps={eps:.1e} must fail closed when spinodal loop is at f64 pressure roundoff"
+        );
+    }
+
+    // Cross-fluid verification on MBWR32 N2 and C3 (ordinary + near-critical endpoints & splits).
+    for name in ["N2", "C3"] {
+        let fluid = MbwrFluid::new(MbwrKind::Mbwr32, name).unwrap();
+        let cf = fluid.mbwr().critical_point().unwrap();
+        for &eps in &[0.15_f64, 2.0e-6, 5.0e-7, 2.0e-10] {
+            let t = cf.temperature * (1.0 - eps);
+            for &q in &[0.0_f64, 0.5, 1.0] {
+                let sat = fluid.saturated_flash(t, q).unwrap();
+                let props = fluid.equilibrium_properties(&sat).unwrap();
+                let c_fwd = fluid.equilibrium_speed_of_sound(&sat).unwrap();
+
+                let ph = fluid.ph_flash(sat.pressure, props.enthalpy).unwrap();
+                let ps = fluid.ps_flash(sat.pressure, props.entropy).unwrap();
+                assert_eq!(ph.phase, FlashPhase::TwoPhase, "{name} eps={eps} q={q} PH");
+                assert_eq!(ps.phase, FlashPhase::TwoPhase, "{name} eps={eps} q={q} PS");
+                assert!(fluid.equilibrium_response(&ph).unwrap().is_none());
+                assert!(fluid.equilibrium_response(&ps).unwrap().is_none());
+                assert_close(
+                    &format!("{name} eps={eps} q={q} PH beta"),
+                    ph.vapor_fraction,
+                    q,
+                    2e-2,
+                    2e-2,
+                );
+                assert_close(
+                    &format!("{name} eps={eps} q={q} PS beta"),
+                    ps.vapor_fraction,
+                    q,
+                    2e-2,
+                    2e-2,
+                );
+                assert!(
+                    (fluid.equilibrium_properties(&ph).unwrap().enthalpy - props.enthalpy).abs()
+                        <= default_tol * R * ph.temperature
+                );
+                assert!(
+                    (fluid.equilibrium_properties(&ps).unwrap().entropy - props.entropy).abs()
+                        <= default_tol * R
+                );
+                assert_close(
+                    &format!("{name} eps={eps} q={q} PH sound"),
+                    fluid.equilibrium_speed_of_sound(&ph).unwrap(),
+                    c_fwd,
+                    2e-2,
+                    2.0,
+                );
+                assert_close(
+                    &format!("{name} eps={eps} q={q} PS sound"),
+                    fluid.equilibrium_speed_of_sound(&ps).unwrap(),
+                    c_fwd,
+                    2e-2,
+                    2.0,
+                );
+            }
+        }
+    }
+}

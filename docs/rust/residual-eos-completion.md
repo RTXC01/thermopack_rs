@@ -69,26 +69,31 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     Gauss–Legendre integral $\int_{\rho_v}^{\rho_l}(P(T,\rho)-P)/\rho^2\,d\rho$
     in linear pressure whenever the spinodal loop is narrow `< 1e-3 * P` and
     density span `< 0.25 * rho_v`, leaving ordinary temperatures untouched),
-    eliminating direct `mu_l - mu_v` cancellation noise near `Tc` so coexistence
-    pressure and endpoint enthalpies/entropies remain smooth down to
-    `Tc * (1 - 2e-10)` while failing closed when the spinodal loop collapses
-    into pressure roundoff.
+    requiring spinodal loop width `> 128 * EPSILON * P` (so `~10 * EPSILON * P`
+    pressure-polynomial roundoff stays well below the loop) and converging to
+    `4 * EPSILON * P` (`<= 2%` of loop width), eliminating `mu_l - mu_v`
+    cancellation noise near `Tc` so coexistence pressure and endpoints remain
+    smooth down to `Tc * (1 - 1.6e-10)` while failing closed when the spinodal
+    loop collapses into pressure roundoff (`<= 128 * EPSILON * P`).
   - Model-specific pure flashes (`tp_flash`, `saturated_flash`, `ph_flash`,
     `ps_flash`, `uv_flash`, `sv_flash`, `equilibrium_tv`) reusing qualified
     MBWR coexistence and caloric kernels, with resilient near-critical upper
     saturation bracketing (non-monotone ladder down to `1e-11`, local stencil
-    around Clapeyron extrapolation, denser interior probes, Clapeyron-Newton
-    polishing, and conditioning-aware pressure acceptance bounded by both
-    `2e-11 * P` and `1e-2 * (rho_l - rho_v) * min((dP/drho)_l, (dP/drho)_v)`),
+    around Clapeyron extrapolation, denser interior probes, up to 20 safeguarded
+    Clapeyron-Newton polish iterations plus `±4 ULP` local pressure polish, and
+    conditioning-aware pressure acceptance bounded by both `2e-11 * P` and
+    `1e-2 * (rho_l - rho_v) * min((dP/drho)_l, (dP/drho)_v)`, requiring
+    `<= 16 * EPSILON * P` for direct early exit),
     certified homogeneous fallback outside any unresolved near-critical
     saturation band, coupled 2D `(ln T, ln rho)` homogeneous refinement with
     shared validated homogeneous volume readback across `equilibrium_properties`,
     `equilibrium_response`, and `equilibrium_speed_of_sound` (rejecting
     tampered, unstable, off-branch, or out-of-domain stored volumes), and
-    coexistence endpoint refinement with strict caller caloric residual
-    certification (`options.scaled_tolerance * cal_scale`) so exact saturated
-    endpoints (`beta = 0.0` and `1.0`, including near-critical) retain
-    `TwoPhase` identity while neighboring homogeneous states (`±1e-8 K`,
+    consecutive-ULP coexistence endpoint refinement within `<= 64 * EPSILON * P`
+    with strict caller caloric residual certification
+    (`options.scaled_tolerance * cal_scale`) so exact saturated endpoints
+    (`beta = 0.0` and `1.0`, including near-critical) retain `TwoPhase`
+    identity across platforms while neighboring homogeneous states (`±1e-8 K`,
     `±1e-9 K`, `±1e-10 K`) remain homogeneous and close public readback within
     the requested tolerance.
   - Equilibrium TP response (`equilibrium_response`) and equilibrium speed of
@@ -180,7 +185,7 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     6. `tv_fres_vvv_noncubic_stops`
     7. `pt_pseudo_c1_co2` vs `pt_pseudo_co2_c1` (component-order asymmetry)
     8. `mbwr_find_extremum_liquid_sign` (inverted convexity guard)
-- **Independent Rust verification** (`tests/residual_eos_completion.rs`, 15 tests):
+- **Independent Rust verification** (`tests/residual_eos_completion.rs`, 16 tests):
   - Strict fixture manifest rejection (empty, bad header, truncated, tag
     mismatch, NaN, duplicate case).
   - Centered finite-difference, Euler homogeneity, zero-mole stability,
@@ -198,15 +203,19 @@ critical solvers (PR 10), and FFI/packaging in their later milestones.
     agreement across all direct and selective routes for
     `MultiparameterIdealMixture`.
   - MBWR `TP`/`PH`/`PS`/`UV`/`SV`/equilibrium-`TV` round-trips, near-critical
-    latent (`190.5535317666352 K` including exact `beta = 0.0` and `1.0`
-    endpoints, plus `Tc * (1 - eps)` for `eps in {7e-10, 5e-10, 3e-10, 2.5e-10, 2e-10}`
-    verifying phase split, public readback closure, and acoustic consistency),
+    latent (`190.5535317666352 K` plus `±4 ULP` neighbors and exact `beta = 0.0`
+    and `1.0` endpoints across `eps in {2e-6, 1e-6, 1e-7, 6e-10, 5e-10, 3e-10,
+    2e-10, 1.8e-10, 1.6e-10}`, plus `Tc * (1 - eps)` splits and cross-fluid
+    `N2`/`C3` ordinary & near-critical endpoints verifying phase split, public
+    readback closure, and acoustic consistency),
     near-`Pc` homogeneous (`250 K, 4,598,869.97 Pa`), both sides of both
-    near-critical (`±1e-8 K`, `±1e-9 K`, `±1e-10 K`) and ordinary (`150 K ± 1e-5 K`)
+    near-critical (`190.5535317666352 ± {1e-8, 1e-9, 1e-10} K` and
+    `Tc * (1 - 2e-6) ± 1e-8 K`) and ordinary (`150 K ± 1e-5 K`)
     saturated endpoints verifying exact caller caloric tolerance on public
     `equilibrium_properties` readback, tampered stored-volume rejection, and
-    phase/response/sound preservation, unresolved-band fail-closed rejection
-    (`Pc * (1 - 1e-14)`), isentropic FD for
+    phase/response/sound preservation, fail-closed rejection of noise-dominated
+    spinodal loops (`Tc * (1 - 7e-11)`, `Tc * (1 - 4e-11)`) and unresolved
+    near-critical bands (`Pc * (1 - 1e-14)`), isentropic FD for
     homogeneous & two-phase speed of sound, physical bounded-fallback vs
     baseline `stable_density` (`C3` 407 K / 100 MPa and `N2` 139 K / 100 MPa),
     certified vapor & liquid `find_extremum` & `density_meta_extrem` (including

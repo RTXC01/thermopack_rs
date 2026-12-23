@@ -153,6 +153,8 @@ impl Alpha {
         let classic = match kind {
             CubicKind::PengRobinson => C::PengRobinson,
             CubicKind::VanDerWaals => C::VanDerWaals,
+            CubicKind::SchmidtWenzel => C::SchmidtWenzel,
+            CubicKind::PatelTeja => C::PatelTeja,
             _ => C::Soave,
         };
         let eos = if kind == CubicKind::RedlichKwong {

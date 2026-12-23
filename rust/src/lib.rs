@@ -202,17 +202,17 @@ pub use ljs::{
 pub use ljs_wca::{LjsWca, LjsWcaControl, PreparedLjsWca};
 pub use mbwr::{
     Mbwr, MbwrDensityIteration, MbwrDensityParameters, MbwrDensityPath, MbwrEquilibrium,
-    MbwrHelmholtzTerm, MbwrInitialization, MbwrKind, MbwrPressure, MbwrRecord, PreparedMbwr,
-    PreparedMbwrDensity, mbwr_records,
+    MbwrExtremumResult, MbwrHelmholtzTerm, MbwrInitialization, MbwrKind, MbwrMetadataStatus,
+    MbwrPressure, MbwrRecord, PreparedMbwr, PreparedMbwrDensity, mbwr_records,
 };
 pub use mbwr::{MbwrResidualTp, MbwrTpDerivatives, MbwrTpQuantity};
 pub use mbwr_caloric::{
-    MbwrFluid, MbwrSourceTpProperties, MbwrSourceTpState, MbwrTpProperties, MbwrTvProperties,
-    MbwrTvQuantity, PreparedMbwrFluid, PreparedMbwrFluidTp, PreparedMbwrSourceTp,
+    MbwrEquilibriumTv, MbwrFluid, MbwrSourceTpProperties, MbwrSourceTpState, MbwrTpProperties,
+    MbwrTvProperties, MbwrTvQuantity, PreparedMbwrFluid, PreparedMbwrFluidTp, PreparedMbwrSourceTp,
 };
 pub use mixture_saturation::{MixtureSaturation, SaturationKind};
 pub use multiparameter::{
-    HelmholtzJet, LennardJonesKind, LennardJonesParameters, Multiparameter,
+    HelmholtzJet, LennardJonesKind, LennardJonesParameters, MeosReferenceState, Multiparameter,
     MultiparameterDensityIteration, MultiparameterEquilibrium, MultiparameterEquilibriumTv,
     MultiparameterPressureJet, MultiparameterSpinodalBracket, MultiparameterState,
     PreparedMultiparameter,
@@ -222,6 +222,7 @@ pub use multiparameter_data::{
 };
 pub use multiparameter_ideal_mixture::{
     MultiparameterIdealMixture, MultiparameterIdealMixtureState,
+    MultiparameterIdealMixtureTotalState,
 };
 pub use multipol::{MultipolHelmholtz, MultipolParams, MultipolPressureJet};
 pub use pc_saft::{
@@ -231,8 +232,8 @@ pub use pc_saft::{
 };
 pub use pc_saft_data::{PcSaftKijRecord, PcSaftRecord};
 pub use pets::{
-    Pets, PetsContributions, PetsDiameter, PetsEquilibrium, PetsEquilibriumTv, PetsTvProperties,
-    PetsVolumeIteration, PreparedPets, PureCriticalPoint,
+    PETS_ALPHA_VDW, Pets, PetsContributions, PetsDiameter, PetsEquilibrium, PetsEquilibriumTv,
+    PetsTvProperties, PetsVolumeIteration, PreparedPets, PureCriticalPoint,
 };
 pub use saft_vrmie::{
     HardSphereReference, MieOptions, MieTerms, PackingRule, PreparedSaftVrMie, QuantumVariant,

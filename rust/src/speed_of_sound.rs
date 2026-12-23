@@ -115,7 +115,7 @@ impl ThermoModel {
         {
             return m.speed_of_sound(t, &x);
         }
-        let p_tv = self.pressure_tv(t, v, n, PropertyContribution::Overall)?;
+        let p_tv = self.pressure_tv_without_d2p_dv2(t, v, n, PropertyContribution::Overall)?;
         let s_tv = self.entropy_tv(t, v, n, PropertyContribution::Overall)?;
         let dt_dv = -s_tv.dv / s_tv.dt;
         let dp_dv_s = p_tv.dp_dv + p_tv.dp_dt * dt_dv;

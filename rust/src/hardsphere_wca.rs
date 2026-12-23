@@ -381,6 +381,84 @@ impl CavityPreparedTemp {
         Ok((value, fn_e, fn_ee))
     }
 
+    /// Evaluate the molar cavity Helmholtz energy and its first through third
+    /// packing-fraction derivatives `(F_n, dF_n/deta, d^2F_n/deta^2, d^3F_n/deta^3)`.
+    pub(crate) fn evaluate_eta_third(&self, eta: f64) -> Result<(f64, f64, f64, f64)> {
+        use crate::hyperdual::HyperDual;
+        if !eta.is_finite() || eta < 0.0 {
+            return Err(Error::InvalidInput(
+                "nonnegative finite packing fraction required for cavity integral",
+            ));
+        }
+        let inv_d3 = 1.0 / (self.d_star * self.d_star * self.d_star);
+        if eta > ETA_C {
+            let (a, b, c, a_e, b_e, c_e, a_ee, b_ee, c_ee) = cavity_parameters(ETA_C);
+            let diff = eta - ETA_C;
+            let half_d2 = 0.5 * diff * diff;
+            let (mut i_val, mut i_e, mut i_ee) = (0.0, 0.0, 0.0);
+            for idx in 0..(2 * N_QUAD) {
+                let rs = self.r_hs[idx];
+                let rs3 = rs * rs * rs;
+                let w = self.weight[idx];
+                let y0 = (a + b * rs + c * rs3).exp();
+                let slope = a_e + b_e * rs + c_e * rs3;
+                let y_e0 = y0 * slope;
+                let y_ee0 = y0 * (slope * slope + a_ee + b_ee * rs + c_ee * rs3);
+                i_val += w * (y0 + y_e0 * diff + y_ee0 * half_d2);
+                i_e += w * (y_e0 + y_ee0 * diff);
+                i_ee += w * y_ee0;
+            }
+            let value = -12.0 * eta * i_val * inv_d3;
+            let fn_e = -12.0 * (i_val + eta * i_e) * inv_d3;
+            let fn_ee = -12.0 * (2.0 * i_e + eta * i_ee) * inv_d3;
+            let fn_eee = -36.0 * i_ee * inv_d3;
+            if ![value, fn_e, fn_ee, fn_eee].iter().all(|v| v.is_finite()) {
+                return Err(Error::InvalidInput(
+                    "non-finite cavity integral third density derivative",
+                ));
+            }
+            return Ok((value, fn_e, fn_ee, fn_eee));
+        }
+
+        let e = HyperDual {
+            f0: eta,
+            f1: 1.0,
+            f2: 1.0,
+            f3: 1.0,
+            f12: 0.0,
+            f13: 0.0,
+            f23: 0.0,
+            f123: 0.0,
+            order: 3,
+        };
+        let one = HyperDual::with_order(1.0, 3);
+        let two = HyperDual::with_order(2.0, 3);
+        let three = HyperDual::with_order(3.0, 3);
+        let om = one - e;
+        let den = om * om * om;
+        let a = (three - e) / den - three;
+        let b = (e * (two - e) * (-3.0)) / den;
+        let c = (((two - e) / den) * 0.5).ln() - (e * (two - e * 6.0 + e * e * 3.0)) / den;
+        let mut i_hd = HyperDual::with_order(0.0, 3);
+        for idx in 0..(2 * N_QUAD) {
+            let rs = self.r_hs[idx];
+            let rs3 = rs * rs * rs;
+            let w = self.weight[idx];
+            let y = (a + b * rs + c * rs3).exp();
+            i_hd = i_hd + y * w;
+        }
+        let fn_hd = i_hd * e * (-12.0 * inv_d3);
+        if ![fn_hd.f0, fn_hd.f1, fn_hd.f12, fn_hd.f123]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(Error::InvalidInput(
+                "non-finite cavity integral third density derivative",
+            ));
+        }
+        Ok((fn_hd.f0, fn_hd.f1, fn_hd.f12, fn_hd.f123))
+    }
+
     /// Evaluate the molar cavity Helmholtz energy and all 6 `(T, rho)` derivatives.
     pub(crate) fn evaluate_density(
         &self,
@@ -469,6 +547,25 @@ pub fn pure_hard_sphere_eta(eta: f64, kolafa: bool) -> Result<(f64, f64, f64)> {
         let a_ee = (10.0 - 4.0 * eta) / om4;
         Ok((a, a_e, a_ee))
     }
+}
+
+/// Pure-fluid molar hard-sphere reduced Helmholtz energy and its first through
+/// third packing-fraction derivatives `(a, da/deta, d^2a/deta^2, d^3a/deta^3)`.
+pub fn pure_hard_sphere_eta_third(eta: f64, kolafa: bool) -> Result<(f64, f64, f64, f64)> {
+    let (a, a_e, a_ee) = pure_hard_sphere_eta(eta, kolafa)?;
+    let om = 1.0 - eta;
+    let om5 = crate::numerics::ipow(om, 5);
+    let a_eee = if kolafa {
+        (5.0 / 3.0) * (22.0 - 8.0 * eta - 2.0 * eta * eta) / om5
+    } else {
+        (36.0 - 12.0 * eta) / om5
+    };
+    if !a_eee.is_finite() {
+        return Err(Error::InvalidInput(
+            "non-finite hard-sphere third packing derivative",
+        ));
+    }
+    Ok((a, a_e, a_ee, a_eee))
 }
 
 /// Pure-fluid molar hard-sphere reduced Helmholtz energy and all 6 `(T, rho)`

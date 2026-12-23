@@ -798,6 +798,38 @@ impl PcSaft {
         Ok(out)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`,
+    /// summing hard-chain, dispersion, association, and multipolar contributions.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: &[f64]) -> Result<f64> {
+        let (total, v_unit, composition) =
+            validate_tvn(self.num_components(), temperature, volume, moles)?;
+        let prepared = PreparedPcSaft::new(self, temperature, &composition)?;
+        let mut f_vvv_u = prepared.nonassoc_fres_vvv_unit(v_unit)?;
+
+        if self.assoc.has_sites() {
+            let rdf_provider = PcSaftRdfProvider::new(&prepared, v_unit);
+            f_vvv_u += association::assoc_fres_vvv(
+                &self.assoc,
+                &rdf_provider,
+                temperature,
+                v_unit,
+                &composition,
+            )?;
+        }
+
+        if let Some(mp) = &self.multipol
+            && mp.is_active()
+        {
+            f_vvv_u += mp.fres_vvv(temperature, v_unit, &composition)?;
+        }
+
+        let f_vvv = f_vvv_u / (total * total);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite PC-SAFT F_VVV"));
+        }
+        Ok(f_vvv)
+    }
+
     /// Evaluates only the non-associating, non-polar (hard-chain + dispersion)
     /// 10-block reduced residual Helmholtz energy $F(T, V, n)$ and derivatives.
     pub fn nonassoc_residual_helmholtz_tv(
@@ -1366,6 +1398,49 @@ impl AssociationRdfProvider for PcSaftRdfProvider<'_, '_> {
             covol,
             covol_t: 0.0,
             covol_tt: 0.0,
+        })
+    }
+
+    fn rdf_volume_third(
+        &self,
+        i: usize,
+        j: usize,
+    ) -> Result<crate::association::AssocRdfVolumeThird> {
+        use crate::hyperdual::HyperDual;
+        let covol = self.covol(i, j);
+        let v_hd = HyperDual {
+            f0: self.v_unit,
+            f1: 1.0,
+            f2: 1.0,
+            f3: 1.0,
+            f12: 0.0,
+            f13: 0.0,
+            f23: 0.0,
+            f123: 0.0,
+            order: 3,
+        };
+        let one = HyperDual::with_order(1.0, 3);
+        let rho = one / v_hd;
+        let g_hd = if self.packing.is_some() {
+            let (_, _, z2_1, z3_1) = self.prepared.bmcsl_zetas(1.0);
+            let z2 = rho * z2_1;
+            let z3 = rho * z3_1;
+            let om = one - z3;
+            let om2 = om * om;
+            let om3 = om2 * om;
+            let mu = self.diameters.reduced_diameter(i, j).value;
+            one / om + (z2 * (3.0 * mu)) / om2 + (z2 * z2 * (2.0 * mu * mu)) / om3
+        } else {
+            let eta = rho * self.prepared.eta_factor;
+            let om = one - eta;
+            (one - eta * 0.5) / (om * om * om)
+        };
+        Ok(crate::association::AssocRdfVolumeThird {
+            covol,
+            g: g_hd.f0,
+            g_v: g_hd.f1,
+            g_vv: g_hd.f12,
+            g_vvv: g_hd.f123,
         })
     }
 }
@@ -3078,6 +3153,103 @@ impl<'a> PreparedPcSaft<'a> {
             }
             self.m_bar * alpha_hs - sum_chain
         }
+    }
+
+    /// Analytic non-associating `F_VVV` at unit total moles `v_unit` (`[mol/m^9]`).
+    fn nonassoc_fres_vvv_unit(&self, v_unit: f64) -> Result<f64> {
+        use crate::hyperdual::HyperDual;
+        let rho_f = 1.0 / v_unit;
+        let eta_f = self.packing_fraction(rho_f);
+        if !eta_f.is_finite() || eta_f <= 0.0 || eta_f >= 1.0 {
+            return Err(Error::InvalidInput(
+                "PC-SAFT packing fraction out of bounds",
+            ));
+        }
+        let v_hd = HyperDual {
+            f0: v_unit,
+            f1: 1.0,
+            f2: 1.0,
+            f3: 1.0,
+            f12: 0.0,
+            f13: 0.0,
+            f23: 0.0,
+            f123: 0.0,
+            order: 3,
+        };
+        let one = HyperDual::with_order(1.0, 3);
+        let rho = one / v_hd;
+        let eta = rho * self.eta_factor;
+        let om = one - eta;
+        let om2 = om * om;
+        let om3 = om2 * om;
+
+        let nc = self.model.components.len();
+        let alpha_hc = if self.model.kind.is_simplified() || nc == 1 {
+            let alpha_hs = (eta * 4.0 - eta * eta * 3.0) / om2;
+            let g = (one - eta * 0.5) / om3;
+            let mut sum_chain = 0.0;
+            if self.model.kind.is_simplified() {
+                for i in 0..nc {
+                    sum_chain += self.mole_fractions[i] * (self.model.components[i].m - 1.0);
+                }
+            } else {
+                let m0 = self.model.components[0].m;
+                if m0 > 1.0 {
+                    sum_chain = m0 - 1.0;
+                }
+            }
+            alpha_hs * self.m_bar - g.ln() * sum_chain
+        } else {
+            let (c0, c1, c2, c3) = self.bmcsl_zetas(1.0);
+            let z2 = rho * c2;
+            let z3 = rho * c3;
+            let omz = one - z3;
+            let omz2 = omz * omz;
+            let omz3 = omz2 * omz;
+            let ln_omz = omz.ln();
+            // Cancel rho in z_k ratios analytically to avoid 0/0 or redundant divisions.
+            let r12 = (c1 * c2) / c0;
+            let r23 = (c2 * c2 * c2) / (c0 * c3);
+            let r232 = (c2 * c2 * c2) / (c0 * c3 * c3);
+            let alpha_hs = (rho * (3.0 * r12)) / omz + (rho * r23) / omz2 + ln_omz * (r232 - 1.0);
+            let mut sum_chain = HyperDual::with_order(0.0, 3);
+            for i in 0..nc {
+                let mi = self.model.components[i].m;
+                if mi > 1.0 {
+                    let mu_ii = 0.5 * self.d[i];
+                    let g_ii = one / omz
+                        + (z2 * (3.0 * mu_ii)) / omz2
+                        + (z2 * z2 * (2.0 * mu_ii * mu_ii)) / omz3;
+                    sum_chain = sum_chain + g_ii.ln() * (self.mole_fractions[i] * (mi - 1.0));
+                }
+            }
+            alpha_hs * self.m_bar - sum_chain
+        };
+
+        // Dispersion contribution.
+        let mut i1 = HyperDual::with_order(self.a_disp[6], 3);
+        let mut i2 = HyperDual::with_order(self.b_disp[6], 3);
+        for k in (0..6).rev() {
+            i1 = i1 * eta + self.a_disp[k];
+            i2 = i2 * eta + self.b_disp[k];
+        }
+        let e2 = eta * eta;
+        let e3 = e2 * eta;
+        let e4 = e2 * e2;
+        let om4 = om2 * om2;
+        let q = om * (HyperDual::with_order(2.0, 3) - eta);
+        let o1 = (eta * 8.0 - e2 * 2.0) / om4;
+        let o2 = (eta * 20.0 - e2 * 27.0 + e3 * 12.0 - e4 * 2.0) / (q * q);
+        let c1 = one / (one + o1 * self.m_bar + o2 * (1.0 - self.m_bar));
+        let alpha_disp = rho
+            * (-(std::f64::consts::PI * N_AVOGADRO))
+            * (i1 * (2.0 * self.m2e1s3_val) + c1 * i2 * (self.m_bar * self.m2e2s3_val));
+
+        let total = alpha_hc + alpha_disp;
+        if !total.f123.is_finite() {
+            return Err(Error::InvalidInput("non-finite PC-SAFT nonassoc F_VVV"));
+        }
+        Ok(total.f123)
     }
 
     fn bmcsl_zetas(&self, rho: f64) -> (f64, f64, f64, f64) {

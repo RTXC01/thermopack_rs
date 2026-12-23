@@ -264,9 +264,38 @@ impl PreparedMultiparameter<'_> {
         }
         Ok(jet)
     }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9]
+    /// (or reduced units for reduced LJTS).
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "volume")?;
+        positive(moles, "moles")?;
+        let rho = moles / volume;
+        let delta = rho / self.eos.rc();
+        let mut family = [[0.0; 3]; 3];
+        self.visit_density_terms(|term| {
+            let q = term.evaluate(delta);
+            for (sum, &value) in family[term.family].iter_mut().zip(&q[..3]) {
+                *sum += value;
+            }
+            Ok(())
+        })?;
+        let total1 = (family[0][1] + family[1][1]) + family[2][1];
+        let total2 = (family[0][2] + family[1][2]) + family[2][2];
+        let f_vvv = -(rho / (volume * volume)) * (2.0 * total1 + delta * total2);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("nonfinite multiparameter F_VVV"));
+        }
+        Ok(f_vvv)
+    }
 }
 
 impl Multiparameter {
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9]
+    /// (or reduced units for reduced LJTS).
+    pub fn fres_vvv(&self, t: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.prepare(t)?.fres_vvv(volume, moles)
+    }
     /// Refine the local fluid critical point from stored reducing T and density.
     /// This solves P_rho=P_rhorho=0, rather than returning table metadata.
     /// If that guess fails or reaches a nonordinary stationary point, guesses

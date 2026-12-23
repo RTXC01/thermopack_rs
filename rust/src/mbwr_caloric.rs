@@ -18,7 +18,10 @@ use crate::{
     PurePressure, R, Result, error::positive,
 };
 
+mod mbwr_flash;
+mod mbwr_response;
 mod mbwr_total_tp;
+pub use mbwr_flash::MbwrEquilibriumTv;
 pub use mbwr_total_tp::{
     MbwrSourceTpProperties, MbwrSourceTpState, MbwrTpProperties, PreparedMbwrFluidTp,
     PreparedMbwrSourceTp,
@@ -118,6 +121,11 @@ impl MbwrFluid {
 
     pub fn molar_mass(&self) -> f64 {
         self.molar_mass
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9].
+    pub fn fres_vvv(&self, t: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.eos.prepare(t)?.fres_vvv(volume, moles)
     }
 
     /// Prepare coefficients and ideal caloric values once at temperature T.

@@ -81,7 +81,7 @@ pub struct TvPressure {
     pub dp_dv: f64,
     /// `(dP / dn_i)_{T,V}` [Pa / mol].
     pub dp_dn: Vec<f64>,
-    /// Optional `(d^2P / dV^2)_{T,n}` [Pa / m^6] (available for cubic and ideal EOS).
+    /// Optional `(d^2P / dV^2)_{T,n}` [Pa / m^6] (available for all TV-capable EOS families).
     pub d2p_dv2: Option<f64>,
 }
 
@@ -356,6 +356,8 @@ impl ThermoEos {
                 CubicKind::PengRobinson => EosId::Pr,
                 CubicKind::SoaveRedlichKwong | CubicKind::RedlichKwong => EosId::Srk,
                 CubicKind::VanDerWaals => EosId::Vdw,
+                CubicKind::SchmidtWenzel => EosId::Sw,
+                CubicKind::PatelTeja => EosId::Pt,
             },
             Self::Cpa(m) => match m.cubic_kind() {
                 CpaCubicKind::Srk => EosId::CpaSrk,
@@ -763,11 +765,13 @@ impl ThermoModel {
                 Error::UnsupportedDetail(format!("unknown equation of state: {eos_trim}"))
             })?;
             match desc.id {
-                EosId::Srk | EosId::Pr | EosId::Vdw => {
+                EosId::Srk | EosId::Pr | EosId::Vdw | EosId::Sw | EosId::Pt => {
                     let kind = match desc.id {
                         EosId::Pr => CubicKind::PengRobinson,
                         EosId::Srk => CubicKind::SoaveRedlichKwong,
                         EosId::Vdw => CubicKind::VanDerWaals,
+                        EosId::Sw => CubicKind::SchmidtWenzel,
+                        EosId::Pt => CubicKind::PatelTeja,
                         _ => unreachable!(),
                     };
                     let mixing_rule = parse_mixing_rule(options.mixing)?;
@@ -787,16 +791,6 @@ impl ThermoModel {
                         cubic.set_b_exponent(s)?;
                     }
                     Self::from_eos(cubic)?
-                }
-                EosId::Sw => {
-                    return Err(Error::Unsupported(
-                        "Schmidt-Wensel (SW) three-parameter cubic EOS is pending (roadmap PR 8)",
-                    ));
-                }
-                EosId::Pt => {
-                    return Err(Error::Unsupported(
-                        "Patel-Teja (PT) three-parameter cubic EOS is pending (roadmap PR 8)",
-                    ));
                 }
                 EosId::Lk => Self::init_lee_kesler(options.components, options.kij_ref)?,
                 EosId::CspSrk | EosId::CspPr => {
@@ -873,16 +867,8 @@ impl ThermoModel {
             "SRK" => CubicKind::SoaveRedlichKwong,
             "RK" => CubicKind::RedlichKwong,
             "VDW" => CubicKind::VanDerWaals,
-            "SW" => {
-                return Err(Error::Unsupported(
-                    "Schmidt-Wensel (SW) three-parameter cubic EOS is pending (roadmap PR 8)",
-                ));
-            }
-            "PT" => {
-                return Err(Error::Unsupported(
-                    "Patel-Teja (PT) three-parameter cubic EOS is pending (roadmap PR 8)",
-                ));
-            }
+            "SW" => CubicKind::SchmidtWenzel,
+            "PT" => CubicKind::PatelTeja,
             _ => {
                 return Err(Error::UnsupportedDetail(format!(
                     "unknown cubic EOS: {eos}"
@@ -935,11 +921,8 @@ impl ThermoModel {
             "SRK" => CubicKind::SoaveRedlichKwong,
             "RK" => CubicKind::RedlichKwong,
             "VDW" => CubicKind::VanDerWaals,
-            "SW" | "PT" => {
-                return Err(Error::Unsupported(
-                    "three-parameter cubic pseudo-component EOS is pending (roadmap PR 8)",
-                ));
-            }
+            "SW" => CubicKind::SchmidtWenzel,
+            "PT" => CubicKind::PatelTeja,
             _ => {
                 return Err(Error::UnsupportedDetail(format!(
                     "unknown cubic EOS: {eos}"
@@ -1158,16 +1141,13 @@ impl ThermoModel {
     /// Initialize a multiparameter EOS (`eoslibinit::init_multiparameter`).
     ///
     /// Supports `NIST_MEOS`, `LJ_MEOS`, `LJTS_MEOS`, `MBWR19`, `MBWR32`, and
-    /// `NIST_MEOS_MIX` with `"DEFAULT"` reference state. Non-default MEOS
-    /// reference states (`"IIR"`, `"NBP"`, `"ASHRAE"`, `"IDGAS"`,
-    /// `"TRIPLE_POINT"`) return [`Error::Unsupported`] (roadmap PR 8).
+    /// `NIST_MEOS_MIX`. Reference states `"DEFAULT"`, `"IIR"`, `"NBP"`,
+    /// `"ASHRAE"`, `"IDGAS"`, and `"TRIPLE_POINT"` are supported for NIST/LJ
+    /// multiparameter models and `NIST_MEOS_MIX`; `MBWR19`/`MBWR32` use ideal-gas
+    /// database references (`"DEFAULT"` only).
     pub fn init_multiparameter(comps: &str, meos: &str, ref_state: &str) -> Result<Self> {
         let names = parse_component_list(comps)?;
-        if !ref_state.trim().eq_ignore_ascii_case("DEFAULT") {
-            return Err(Error::Unsupported(
-                "non-DEFAULT multiparameter reference states (IIR/NBP/ASHRAE/IDGAS/TRIPLE_POINT) are pending (roadmap PR 8)",
-            ));
-        }
+        let parsed_ref = crate::multiparameter::MeosReferenceState::from_name(ref_state)?;
         let meos_upper = meos.trim().to_ascii_uppercase();
         match meos_upper.as_str() {
             "NIST_MEOS" => {
@@ -1176,7 +1156,7 @@ impl ThermoModel {
                         "NIST_MEOS only supports a single pure component",
                     ));
                 }
-                Self::from_eos(Multiparameter::new(names[0])?)
+                Self::from_eos(Multiparameter::with_reference_state(names[0], parsed_ref)?)
             }
             "LJ_MEOS" => {
                 if names.len() != 1 {
@@ -1184,10 +1164,9 @@ impl ThermoModel {
                         "LJ_MEOS only supports a single pure component",
                     ));
                 }
-                Self::from_eos(Multiparameter::lennard_jones(
-                    names[0],
-                    LennardJonesKind::Full,
-                )?)
+                let mut m = Multiparameter::lennard_jones(names[0], LennardJonesKind::Full)?;
+                m.set_reference_state(parsed_ref)?;
+                Self::from_eos(m)
             }
             "LJTS_MEOS" => {
                 if names.len() != 1 {
@@ -1195,15 +1174,20 @@ impl ThermoModel {
                         "LJTS_MEOS only supports a single pure component",
                     ));
                 }
-                Self::from_eos(Multiparameter::lennard_jones(
-                    names[0],
-                    LennardJonesKind::TruncatedShifted,
-                )?)
+                let mut m =
+                    Multiparameter::lennard_jones(names[0], LennardJonesKind::TruncatedShifted)?;
+                m.set_reference_state(parsed_ref)?;
+                Self::from_eos(m)
             }
             "MBWR19" => {
                 if names.len() != 1 {
                     return Err(Error::InvalidInput(
                         "MBWR19 only supports a single pure component",
+                    ));
+                }
+                if parsed_ref != crate::multiparameter::MeosReferenceState::Default {
+                    return Err(Error::Unsupported(
+                        "non-DEFAULT MEOS reference states are only defined for NIST/LJ multiparameter models, not MBWR",
                     ));
                 }
                 Self::from_eos(MbwrFluid::new(MbwrKind::Bender19, names[0])?)
@@ -1214,9 +1198,16 @@ impl ThermoModel {
                         "MBWR32 only supports a single pure component",
                     ));
                 }
+                if parsed_ref != crate::multiparameter::MeosReferenceState::Default {
+                    return Err(Error::Unsupported(
+                        "non-DEFAULT MEOS reference states are only defined for NIST/LJ multiparameter models, not MBWR",
+                    ));
+                }
                 Self::from_eos(MbwrFluid::new(MbwrKind::Mbwr32, names[0])?)
             }
-            "NIST_MEOS_MIX" => Self::from_eos(MultiparameterIdealMixture::new(&names)?),
+            "NIST_MEOS_MIX" => Self::from_eos(MultiparameterIdealMixture::with_reference_state(
+                &names, parsed_ref,
+            )?),
             _ => Err(Error::UnsupportedDetail(format!(
                 "unknown multiparameter EOS: {meos}"
             ))),
@@ -1936,10 +1927,12 @@ impl ThermoModel {
         self.map_helmholtz_to_apparent(h_real)
     }
 
-    /// Third volume derivative `F_VVV = d^3F^res / dV^3` `[mol / m^6]` (`single_phase::TV_CalcFres`).
+    /// Third volume derivative `F_VVV = d^3F^res / dV^3` `[mol / m^9]` (`single_phase::TV_CalcFres`).
     ///
-    /// Supported for cubic EOS and ideal EOS (`0.0`); returns [`Error::Unsupported`]
-    /// for other families, matching `single_phase.f90:727-729`.
+    /// Supported analytically for all TV-capable EOS families (`Cubic`, `Ideal`,
+    /// `Cpa`, `PcSaft`, `SaftVrMie`, `ExtCsp`, `Multiparameter`, `Mbwr`, `Pets`,
+    /// `LjsBh`, `LjsWca`, `LjsUv`, `LjsUf`); returns [`Error::Unsupported`] for
+    /// TP-only models (`LeeKesler`, `MultiparameterIdealMixture`).
     pub fn fres_vvv_tv(&self, t: f64, v: f64, n: &[f64]) -> Result<f64> {
         positive(t, "temperature")?;
         positive(v, "volume")?;
@@ -1957,8 +1950,22 @@ impl ThermoModel {
                 let ideal_d2p = 2.0 * total * R * t / (v * v * v);
                 Ok((ideal_d2p - d2p_dv2) / (R * t))
             }
-            _ => Err(Error::Unsupported(
-                "F_VVV is only supported for cubic and ideal equations of state",
+            ThermoEos::Cpa(cpa) => cpa.fres_vvv(t, v, &ne),
+            ThermoEos::PcSaft(saft) => saft.fres_vvv(t, v, &ne),
+            ThermoEos::SaftVrMie(mie) => mie.fres_vvv(t, v, &ne),
+            ThermoEos::ExtCsp(csp) => csp.fres_vvv(t, v, &ne),
+            ThermoEos::Multiparameter(meos) => meos.fres_vvv(t, v, total),
+            ThermoEos::Mbwr(mbwr) => mbwr.fres_vvv(t, v, total),
+            ThermoEos::Pets(pets) => pets.fres_vvv(t, v, total),
+            ThermoEos::LjsBh(ljs) => ljs.fres_vvv(t, v, total),
+            ThermoEos::LjsWca(ljs) => ljs.fres_vvv(t, v, total),
+            ThermoEos::LjsUv(ljs) => ljs.fres_vvv(t, v, total),
+            ThermoEos::LjsUf(ljs) => ljs.fres_vvv(t, v, total),
+            ThermoEos::LeeKesler(_) => Err(Error::Unsupported(
+                "Lee-Kesler does not implement TV residual Helmholtz F_VVV",
+            )),
+            ThermoEos::MultiparameterIdealMixture(_) => Err(Error::Unsupported(
+                "NIST_MEOS_MIX does not implement TV residual Helmholtz F_VVV",
             )),
         }
     }
@@ -1990,27 +1997,7 @@ impl ThermoModel {
             return Ok(m.prepare(t)?.ideal_helmholtz(v, ne[0])?.into());
         }
         if let ThermoEos::MultiparameterIdealMixture(mix) = &self.eos {
-            // Ideal Helmholtz energy of an ideal mixture of NIST multiparameter fluids:
-            // F_id(T, V, n) = sum_i n_i * alpha_0,i(T, rho_i = n_i / V)
-            // Note that single_eos%nist uses each component's built-in ideal Helmholtz.
-            let mut out = HelmholtzDerivatives::zeros(nce);
-            for (i, comp) in mix.components().iter().enumerate() {
-                if ne[i] <= 0.0 {
-                    continue;
-                }
-                let h = comp.prepare(t)?.ideal_helmholtz(v, ne[i])?;
-                out.f += h.value;
-                out.f_t += h.dt;
-                out.f_v += h.dv;
-                out.f_n[i] = h.dn;
-                out.f_tt += h.dtt;
-                out.f_tv += h.dtv;
-                out.f_tn[i] = h.dtn;
-                out.f_vv += h.dvv;
-                out.f_vn[i] = h.dvn;
-                out.f_nn[i * nce + i] = h.dnn;
-            }
-            return Ok(out);
+            return mix.ideal_helmholtz_tv(t, v, ne);
         }
 
         let ideals = self.collect_ideals()?;
@@ -2036,7 +2023,17 @@ impl ThermoModel {
         n: &[f64],
         contribution: PropertyContribution,
     ) -> Result<TvPressure> {
-        self.pressure_tv_impl(t, v, n, contribution, false)
+        self.pressure_tv_impl(t, v, n, contribution, false, true)
+    }
+
+    pub(crate) fn pressure_tv_without_d2p_dv2(
+        &self,
+        t: f64,
+        v: f64,
+        n: &[f64],
+        contribution: PropertyContribution,
+    ) -> Result<TvPressure> {
+        self.pressure_tv_impl(t, v, n, contribution, false, false)
     }
 
     /// Source-compatible TV pressure preserving `eostv.f90:84`, where `PROP_RESIDUAL`
@@ -2048,7 +2045,7 @@ impl ThermoModel {
         n: &[f64],
         contribution: PropertyContribution,
     ) -> Result<TvPressure> {
-        self.pressure_tv_impl(t, v, n, contribution, true)
+        self.pressure_tv_impl(t, v, n, contribution, true, true)
     }
 
     fn pressure_tv_impl(
@@ -2058,6 +2055,7 @@ impl ThermoModel {
         n: &[f64],
         contribution: PropertyContribution,
         baseline_res_dt: bool,
+        include_d2p_dv2: bool,
     ) -> Result<TvPressure> {
         positive(t, "temperature")?;
         positive(v, "volume")?;
@@ -2078,7 +2076,11 @@ impl ThermoModel {
                     -rgas * t * h.f_tv + p_res / t
                 };
                 let dp_dne_res: Vec<f64> = h.f_vn.iter().map(|&fvn| -rgas * t * fvn).collect();
-                let d2p = self.fres_vvv_tv(t, v, n).ok().map(|fvvv| -rgas * t * fvvv);
+                let d2p = if include_d2p_dv2 {
+                    self.fres_vvv_tv(t, v, n).ok().map(|fvvv| -rgas * t * fvvv)
+                } else {
+                    None
+                };
                 (p_res, dp_dv_res, dp_dt_res, dp_dne_res, d2p)
             } else {
                 (0.0, 0.0, 0.0, vec![0.0; nce], Some(0.0))
@@ -2747,10 +2749,7 @@ impl ThermoModel {
                     prep.volume(p, phase)
                 }
             }
-            ThermoEos::MultiparameterIdealMixture(m) => {
-                let state = m.residual_tp(t, p, ze, phase)?;
-                Ok(state.compressibility_factor * R * t / p)
-            }
+            ThermoEos::MultiparameterIdealMixture(m) => m.molar_volume_tp(t, p, ze, phase),
             ThermoEos::Mbwr(m) => {
                 let params = m.mbwr().source_density_parameters()?;
                 let prep = m.mbwr().prepare_baseline_density(t, params)?;
@@ -2796,6 +2795,12 @@ impl ThermoModel {
                 let mut res = self.thermo_single_branch(t, p, &x, Phase::Vapor)?;
                 res.phase_found = PhaseFlag::Single;
                 return Ok(res);
+            }
+            if matches!(self.eos, ThermoEos::MultiparameterIdealMixture(_)) {
+                // Delegate directly so `thermo` uses the exact same canonical
+                // minimum-Gibbs comparison and tie rule as `total_tp` and all
+                // selective `MultiparameterIdealMixture` facade routes.
+                return self.thermo_single_branch(t, p, &x, Phase::MinimumGibbs);
             }
             let liq = self.thermo_single_branch(t, p, &x, Phase::Liquid)?;
             let vap = self.thermo_single_branch(t, p, &x, Phase::Vapor)?;
@@ -2890,21 +2895,20 @@ impl ThermoModel {
                         "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.residual_tp(t, p, x, phase)?;
                 let nc = x.len();
-                let dn_flat: Vec<f64> = st
-                    .ln_fugacity_coefficients_composition_derivatives
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                debug_assert_eq!(dn_flat.len(), nc * nc);
+                let (ln_phi, dlnphi_dt, dlnphi_dp, volume, phase_found, single_root) =
+                    m.fugacity_tp(t, p, x, phase)?;
                 Ok(TpFugacityResult {
-                    ln_phi: st.ln_fugacity_coefficients,
-                    dlnphi_dt: st.ln_fugacity_coefficients_dt,
-                    dlnphi_dp: st.ln_fugacity_coefficients_dp,
-                    dlnphi_dn: dn_flat,
-                    volume: st.compressibility_factor * R * t / p,
-                    phase_found: PhaseFlag::from(phase),
+                    ln_phi,
+                    dlnphi_dt,
+                    dlnphi_dp,
+                    dlnphi_dn: vec![0.0; nc * nc],
+                    volume,
+                    phase_found: if single_root {
+                        PhaseFlag::Single
+                    } else {
+                        PhaseFlag::from(phase_found)
+                    },
                 })
             }
             ThermoEos::Cubic(cubic) if self.apparent.is_none() => {
@@ -3034,13 +3038,8 @@ impl ThermoModel {
                 })
             }
             ThermoEos::MultiparameterIdealMixture(m) => {
-                let st = m.residual_tp(t, p, ze, phase)?;
-                Ok(TpScalar {
-                    value: st.compressibility_factor,
-                    dt: st.compressibility_factor_dt,
-                    dp: st.compressibility_factor_dp,
-                    dn: st.compressibility_factor_composition_coefficients,
-                })
+                let (value, dt, dp, dn) = m.zfac_tp(t, p, ze, phase)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             ThermoEos::Cubic(cubic) => {
                 let state = cubic.prepare(t, ze)?;
@@ -3168,18 +3167,13 @@ impl ThermoModel {
                 })
             }
             ThermoEos::MultiparameterIdealMixture(m) => {
-                if !residual {
+                if self.apparent.is_some() {
                     return Err(Error::Unsupported(
-                        "total caloric enthalpy for NIST_MEOS_MIX is pending (roadmap PR 8)",
+                        "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.residual_tp(t, p, &xx, phase)?;
-                Ok(TpScalar {
-                    value: st.residual_enthalpy,
-                    dt: st.residual_enthalpy_dt,
-                    dp: st.residual_enthalpy_dp,
-                    dn: st.residual_enthalpy_composition_coefficients,
-                })
+                let (value, dt, dp, dn) = m.enthalpy_tp(t, p, &xx, phase, residual)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             ThermoEos::Ideal(_) => {
                 if residual {
@@ -3285,18 +3279,13 @@ impl ThermoModel {
                 })
             }
             ThermoEos::MultiparameterIdealMixture(m) => {
-                if !residual {
+                if self.apparent.is_some() {
                     return Err(Error::Unsupported(
-                        "total caloric entropy for NIST_MEOS_MIX is pending (roadmap PR 8)",
+                        "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.residual_tp(t, p, &xx, phase)?;
-                Ok(TpScalar {
-                    value: st.residual_entropy,
-                    dt: st.residual_entropy_dt,
-                    dp: st.residual_entropy_dp,
-                    dn: st.residual_entropy_composition_coefficients,
-                })
+                let (value, dt, dp, dn) = m.entropy_tp(t, p, &xx, phase, residual)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             ThermoEos::Ideal(_) => {
                 if residual {
@@ -3440,18 +3429,13 @@ impl ThermoModel {
                 })
             }
             ThermoEos::MultiparameterIdealMixture(m) => {
-                if !residual {
+                if self.apparent.is_some() {
                     return Err(Error::Unsupported(
-                        "total caloric Gibbs energy for NIST_MEOS_MIX is pending (roadmap PR 8)",
+                        "apparent composition is not supported for NIST_MEOS_MIX",
                     ));
                 }
-                let st = m.residual_tp(t, p, &xx, phase)?;
-                Ok(TpScalar {
-                    value: st.residual_gibbs_energy,
-                    dt: st.residual_gibbs_energy_dt,
-                    dp: st.residual_gibbs_energy_dp,
-                    dn: st.residual_gibbs_composition_coefficients,
-                })
+                let (value, dt, dp, dn) = m.gibbs_tp(t, p, &xx, phase, residual)?;
+                Ok(TpScalar { value, dt, dp, dn })
             }
             _ => {
                 let ne = self.apparent_to_real_moles(&xx)?;

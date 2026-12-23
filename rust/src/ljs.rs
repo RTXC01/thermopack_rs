@@ -11,9 +11,10 @@ use crate::error::{Error, Result, positive};
 use crate::hardsphere_wca::{
     CavityPreparedTemp, hard_sphere_diameter as wca_hard_sphere_diameter,
     packing_fraction_vdw_no_segments, pure_eta_per_rho, pure_hard_sphere_density,
-    pure_hard_sphere_eta,
+    pure_hard_sphere_eta, pure_hard_sphere_eta_third,
 };
 use crate::helmholtz::{DensityHelmholtz, PureHelmholtz, PurePressure};
+use crate::hyperdual::HyperDual;
 use std::f64::consts::PI;
 
 /// The polynomial coefficients of the source, in the order of the source
@@ -1535,6 +1536,11 @@ impl LjsBh {
             .residual_helmholtz_tvn(volume, moles)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.prepare(temperature)?.fres_vvv(volume, moles)
+    }
+
     /// Molar first-order term `a1` (before dividing by `T`) and all 10 `(T, V, n)` derivatives
     /// (`calc_LJs_a1`).
     pub fn a1_tvn(&self, temperature: f64, volume: f64, moles: f64) -> Result<PureHelmholtz> {
@@ -1877,6 +1883,52 @@ impl PreparedLjsBh {
             .extensive(volume, moles)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let rho = moles / volume;
+        let r = hd_var(rho);
+        let mut total = HyperDual::with_order(0.0, 3);
+        if self.control.enable_hard_sphere {
+            let (hs, hs_e, hs_ee, hs_eee) =
+                pure_hard_sphere_eta_third(self.eta_per_rho * rho, self.kolafa_pure_reference)?;
+            let s = self.eta_per_rho;
+            total = total + hd_from_derivs(hs, hs_e * s, hs_ee * s * s, hs_eee * s * s * s);
+        }
+        let scale = self.rho_star_per_rho;
+        let rho_star = r * scale;
+        let inv_t = 1.0 / self.temperature;
+        if self.control.enable_a1 {
+            total = total + polynomial_hd(0, self.tau, rho_star, 2.0 * PI * self.eps) * inv_t;
+        }
+        if self.control.enable_a2 {
+            let mut v = polynomial_hd(1, self.tau, rho_star, -PI * self.eps * self.eps);
+            if self.control.enable_chi_correction {
+                let c = polynomial_hd(3, self.tau, rho_star, 1.0);
+                v = v * (HyperDual::with_order(1.0, 3) + c);
+            }
+            let eta_hd = r * self.eta_per_rho;
+            let k = khs_hd(eta_hd);
+            total = total + v * k * (inv_t * inv_t);
+        }
+        if self.control.enable_a3 {
+            let eps3 = self.eps * self.eps * self.eps;
+            let inv_t3 = inv_t * inv_t * inv_t;
+            if self.control.use_lafitte_a3 {
+                let z = r * self.zeta_bar_per_rho;
+                let f4 = self.f_alpha[3];
+                let f5 = self.f_alpha[4];
+                let f6 = self.f_alpha[5];
+                let term = z * (z * f5 + z * z * f6).exp() * (-eps3 * f4);
+                total = total + term * inv_t3;
+            } else {
+                total = total + polynomial_hd(2, self.tau, rho_star, eps3) * inv_t3;
+            }
+        }
+        density_third_to_fres_vvv(total.f1, total.f12, total.f123, volume, moles)
+    }
+
     /// Molar `a1` (before dividing by `T`) and all 10 `(T, V, n)` derivatives.
     pub fn a1_tvn(&self, volume: f64, moles: f64) -> Result<PureHelmholtz> {
         positive(volume, "total volume")?;
@@ -1983,6 +2035,98 @@ impl PreparedLjsBh {
 /// One polynomial of the spline of the excess energy.
 fn polynomial(index: usize, tau: f64, rho: f64) -> f64 {
     polynomial_with_derivatives(index, tau, rho, 1.0).0
+}
+
+pub(crate) fn hd_var(x: f64) -> HyperDual {
+    HyperDual {
+        f0: x,
+        f1: 1.0,
+        f2: 1.0,
+        f3: 1.0,
+        f12: 0.0,
+        f13: 0.0,
+        f23: 0.0,
+        f123: 0.0,
+        order: 3,
+    }
+}
+
+pub(crate) fn hd_from_derivs(f0: f64, f1: f64, f2: f64, f3: f64) -> HyperDual {
+    HyperDual {
+        f0,
+        f1,
+        f2: f1,
+        f3: f1,
+        f12: f2,
+        f13: f2,
+        f23: f2,
+        f123: f3,
+        order: 3,
+    }
+}
+
+pub(crate) fn tanh_univariate(x: HyperDual) -> HyperDual {
+    let t0 = x.f0.tanh();
+    let sech2 = if x.f0.abs() > 350.0 {
+        0.0
+    } else {
+        let c = x.f0.cosh();
+        1.0 / (c * c)
+    };
+    let d1 = sech2;
+    let d2 = -2.0 * t0 * sech2;
+    let d3 = sech2 * (6.0 * t0 * t0 - 2.0);
+    let f1 = d1 * x.f1;
+    let f2 = d1 * x.f12 + d2 * x.f1 * x.f1;
+    let f3 = d1 * x.f123 + 3.0 * d2 * x.f1 * x.f12 + d3 * x.f1 * x.f1 * x.f1;
+    hd_from_derivs(t0, f1, f2, f3)
+}
+
+pub(crate) fn density_third_to_fres_vvv(
+    a_r: f64,
+    a_rr: f64,
+    a_rrr: f64,
+    volume: f64,
+    moles: f64,
+) -> Result<f64> {
+    let v2 = volume * volume;
+    let v4 = v2 * v2;
+    let n2 = moles * moles;
+    let n3 = n2 * moles;
+    let n4 = n2 * n2;
+    let f_vvv = -6.0 * n2 / v4 * a_r - 6.0 * n3 / (v4 * volume) * a_rr - n4 / (v4 * v2) * a_rrr;
+    if !f_vvv.is_finite() {
+        return Err(Error::InvalidInput("non-finite LJ-splined F_VVV"));
+    }
+    Ok(f_vvv)
+}
+
+fn polynomial_hd(index: usize, tau: f64, rho: HyperDual, prefactor: f64) -> HyperDual {
+    let mut powers = [HyperDual::with_order(0.0, 3); 5];
+    powers[4] = rho;
+    for pos in (0..4).rev() {
+        powers[pos] = powers[pos + 1] * rho;
+    }
+    let g = [1.0, tau, tau * tau];
+    let mut value = HyperDual::with_order(0.0, 3);
+    for (pos, block) in [0usize, 5, 10].into_iter().enumerate() {
+        let mut sum = HyperDual::with_order(0.0, 3);
+        for column in 0..5 {
+            sum = sum + powers[column] * POLYNOMIALS[(block + column) * 4 + index];
+        }
+        value = value + sum * g[pos];
+    }
+    value * prefactor
+}
+
+fn khs_hd(eta: HyperDual) -> HyperDual {
+    let one = HyperDual::with_order(1.0, 3);
+    let om = one - eta;
+    let om2 = om * om;
+    let eta2 = eta * eta;
+    let eta3 = eta2 * eta;
+    let d = one + eta * 4.0 + eta2 * 4.0 - eta3 * 4.0 + eta2 * eta2;
+    (om2 * om2) / d
 }
 
 /// One polynomial of the spline of the excess energy with its partial
@@ -2984,6 +3128,11 @@ impl LjsUv {
             .residual_helmholtz_tvn(volume, moles)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.prepare(temperature)?.fres_vvv(volume, moles)
+    }
+
     /// Molar reduced hard-sphere contribution and all 10 `(T, V, n)` derivatives.
     pub fn hard_sphere_tvn(
         &self,
@@ -3122,6 +3271,63 @@ impl PreparedLjsUv {
     /// Temperature (K) at which this state was prepared.
     pub fn temperature(&self) -> f64 {
         self.temperature
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let rho = moles / volume;
+        let r = hd_var(rho);
+        let mut total = HyperDual::with_order(0.0, 3);
+        if self.control.enable_hard_sphere {
+            let eta = self.eta_per_rho * rho;
+            let s = self.eta_per_rho;
+            let (hs, hs_e, hs_ee, hs_eee) =
+                pure_hard_sphere_eta_third(eta, self.control.kolafa_pure_reference)?;
+            total = total + hd_from_derivs(hs, hs_e * s, hs_ee * s * s, hs_eee * s * s * s);
+            if let Some(cav) = &self.cavity {
+                let (c, c_e, c_ee, c_eee) = cav.evaluate_eta_third(eta)?;
+                total = total + hd_from_derivs(c, c_e * s, c_ee * s * s, c_eee * s * s * s);
+            }
+        }
+        if self.control.enable_a1 {
+            let rho_star = r * self.rho_star_per_rho;
+            let d_star = self.diameter / self.sigma;
+            let d3 = d_star * d_star * d_star;
+            const C_A1: [f64; 8] = [
+                -0.8513603, 0.2977649, -0.1287404, -0.3377645, 0.7343770, -0.9839062, -0.4592915,
+                0.7963438,
+            ];
+            let a1_div_r = (HyperDual::with_order(C_A1[0] + C_A1[1] * d3, 3)
+                + rho_star * (C_A1[2] + C_A1[3] * d3)
+                + rho_star * rho_star * (C_A1[4] + C_A1[5] * d3)
+                + rho_star * rho_star * rho_star * (C_A1[6] + C_A1[7] * d3))
+                * (2.0 * PI);
+            let mut val = a1_div_r * rho_star * (self.eps / self.temperature);
+            if self.control.enable_virial_term {
+                let b2 = rho_star * self.delta_b2;
+                let u = if self.control.use_temperature_dependent_u_fraction {
+                    const CT: [f64; 7] = [
+                        1.01236, 0.99164, 2.63226, 1.21219, 2.25005, 3.91411, 0.436593,
+                    ];
+                    let beta = self.eps / self.temperature;
+                    let sigma_beta = CT[6].sqrt() * beta / (1.0 + CT[6] * beta * beta).sqrt();
+                    let prefactor = CT[0] + sigma_beta * (CT[1] - CT[0]);
+                    let x = rho_star.pow_real(CT[3]) * CT[2] + rho_star.pow_real(CT[5]) * CT[4];
+                    tanh_univariate(x) * prefactor
+                } else {
+                    const CP: [f64; 5] = [0.11072527, 2.5809656, 1.2333385, 2.3534453, 4.1241290];
+                    let x = rho_star * CP[0]
+                        + rho_star.pow_real(CP[2]) * CP[1]
+                        + rho_star.pow_real(CP[4]) * CP[3];
+                    tanh_univariate(x)
+                };
+                val = val + (HyperDual::with_order(1.0, 3) - u) * b2;
+            }
+            total = total + val;
+        }
+        density_third_to_fres_vvv(total.f1, total.f12, total.f123, volume, moles)
     }
 
     /// Cached WCA hard-sphere diameter and its first two temperature derivatives.
@@ -3599,6 +3805,11 @@ impl LjsUf {
             .residual_helmholtz_tvn(volume, moles)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: f64) -> Result<f64> {
+        self.prepare(temperature)?.fres_vvv(volume, moles)
+    }
+
     /// Molar reduced hard-sphere contribution and all 10 `(T, V, n)` derivatives.
     pub fn hard_sphere_tvn(
         &self,
@@ -3718,6 +3929,67 @@ impl PreparedLjsUf {
     /// Temperature (K) at which this state was prepared.
     pub fn temperature(&self) -> f64 {
         self.temperature
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`.
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "total volume")?;
+        positive(moles, "mole number")?;
+        let rho = moles / volume;
+        let r = hd_var(rho);
+        let mut total = HyperDual::with_order(0.0, 3);
+        if self.control.enable_hard_sphere {
+            let eta = self.eta_per_rho * rho;
+            let s = self.eta_per_rho;
+            let (hs, hs_e, hs_ee, hs_eee) =
+                pure_hard_sphere_eta_third(eta, self.control.kolafa_pure_reference)?;
+            total = total + hd_from_derivs(hs, hs_e * s, hs_ee * s * s, hs_eee * s * s * s);
+            if let Some(cav) = &self.cavity {
+                let (c, c_e, c_ee, c_eee) = cav.evaluate_eta_third(eta)?;
+                total = total + hd_from_derivs(c, c_e * s, c_ee * s * s, c_eee * s * s * s);
+            }
+        }
+        if self.control.enable_a1 {
+            let rho_star = r * self.rho_star_per_rho;
+            let t_star = self.temperature / self.eps;
+            let (phi_param, mf_tab, u_tab) = if self.is_lj() {
+                ([2.215, 2.033], &UF_MF_LJ, &UF_U_LJ)
+            } else {
+                ([2.47, 1.4], &UF_MF_LJS, &UF_U_LJS)
+            };
+            let phi_u =
+                tanh_univariate(rho_star * phi_param[0] + rho_star * rho_star * phi_param[1]);
+            let mut rho_p = [HyperDual::with_order(0.0, 3); 5];
+            rho_p[0] = rho_star;
+            for i in 1..5 {
+                rho_p[i] = rho_p[i - 1] * rho_star;
+            }
+            let sqrt_t = t_star.sqrt();
+            let mut au = HyperDual::with_order(0.0, 3);
+            for i in 0..5 {
+                let p = u_tab[i];
+                let ai = p[0] + p[1] * sqrt_t + p[2] * t_star.powf(p[3]);
+                au = au + rho_p[i] * ai;
+            }
+            au = au * (2.0 * PI);
+            let b = 1.0 / t_star;
+            let mut beta = [0.0; 5];
+            beta[0] = t_star;
+            beta[1] = 1.0;
+            for i in 2..5 {
+                beta[i] = beta[i - 1] * b;
+            }
+            let mut amf = HyperDual::with_order(0.0, 3);
+            for i in 0..5 {
+                for j in 0..5 {
+                    amf = amf + rho_p[j] * (mf_tab[i][j] * beta[i]);
+                }
+            }
+            amf = amf * (-2.0 * PI);
+            let a1 = phi_u * au + (HyperDual::with_order(1.0, 3) - phi_u) * amf;
+            total = total + a1 * (self.eps / self.temperature);
+        }
+        density_third_to_fres_vvv(total.f1, total.f12, total.f123, volume, moles)
     }
 
     /// Cached WCA hard-sphere diameter and its first two temperature derivatives.

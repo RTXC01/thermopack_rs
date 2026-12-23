@@ -422,7 +422,11 @@ impl<'a> PreparedPets<'a> {
     }
 }
 
-impl PetsEquilibrium<'_> {
+impl<'a> PetsEquilibrium<'a> {
+    pub fn prepared(&self) -> PreparedPets<'a> {
+        self.prepared
+    }
+
     /// Molar spinodal volumes, sorted ascending. No critical/end-point
     /// spinodal is invented for a monotone isotherm.
     pub fn spinodal_volumes(&self) -> Vec<f64> {

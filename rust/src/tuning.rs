@@ -362,12 +362,13 @@ impl Cubic {
         if !acf.is_finite() {
             return Err(Error::InvalidInput("finite acentric factor required"));
         }
-        let (omega_a, omega_b) = crate::cubic::omega_ab(self.kind());
+        let (omega_a, omega_b, omega_c, _) = crate::cubic::omega_ab_c_zc(self.kind(), acf)?;
         let rt_c = R * tc;
         let a0 = omega_a * rt_c * rt_c / pc;
         let bi = omega_b * rt_c / pc;
+        let ci = omega_c * rt_c / pc;
         positive(a0, "derived pure attraction parameter a0")?;
         positive(bi, "derived pure covolume parameter b")?;
-        self.set_component_criticals_internal(i, tc, pc, acf, a0, bi)
+        self.set_component_criticals_internal(i, tc, pc, acf, a0, bi, ci)
     }
 }

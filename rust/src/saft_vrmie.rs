@@ -844,6 +844,36 @@ impl SaftVrMie {
         self.derivatives(temperature, volume, moles, EvalMode::Total)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` `[mol/m^9]`,
+    /// combining non-associating (HS, dispersion, chain, quantum) and association terms.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: &[f64]) -> Result<f64> {
+        if volume <= 0.0 || !volume.is_finite() {
+            return Err(Error::InvalidInput("volume must be strictly positive"));
+        }
+        let sum_n: f64 = moles.iter().sum();
+        if sum_n <= 0.0 || !sum_n.is_finite() {
+            return Err(Error::InvalidInput("total moles must be strictly positive"));
+        }
+        let state = self.prepare(temperature, moles)?;
+        let v_unit = volume / sum_n;
+        let rho = 1.0 / v_unit;
+        let mut f_vvv_u = state.eval_volume_third(rho)?;
+        if self.association.has_sites() {
+            f_vvv_u += crate::association::assoc_fres_vvv(
+                &self.association,
+                &MieRdf::new(&state, rho),
+                temperature,
+                v_unit,
+                &state.mole_fractions,
+            )?;
+        }
+        let f_vvv = f_vvv_u / (sum_n * sum_n);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite SAFT-VR Mie F_VVV"));
+        }
+        Ok(f_vvv)
+    }
+
     /// Reduced molar dispersion energy and its TVN derivatives, as used by DFT.
     pub fn dispersion_tvn(
         &self,

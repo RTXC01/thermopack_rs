@@ -18,6 +18,19 @@
 use super::*;
 use crate::Saturation;
 
+/// Positive half-interval nodes and weights for 16-point Gauss-Legendre
+/// quadrature on `[-1, 1]` (exact for polynomials through degree 31).
+const GAUSS_LEGENDRE_16: [(f64, f64); 8] = [
+    (9.894_009_349_916_499e-1, 2.715_245_941_175_405_8e-2),
+    (9.445_750_230_732_326e-1, 6.225_352_393_864_777_6e-2),
+    (8.656_312_023_878_318e-1, 9.515_851_168_249_29e-2),
+    (7.554_044_083_550_03e-1, 1.246_289_712_555_339_5e-1),
+    (6.178_762_444_026_438e-1, 1.495_959_888_165_768_2e-1),
+    (4.580_167_776_572_273_7e-1, 1.691_565_193_950_025_6e-1),
+    (2.816_035_507_792_589e-1, 1.826_034_150_449_236e-1),
+    (9.501_250_983_763_744e-2, 1.894_506_104_550_684_7e-1),
+];
+
 impl MbwrEquilibrium<'_> {
     /// Solve residual chemical-potential equality from the vapor branch to any
     /// higher stable branch, selecting a globally stable candidate in-domain.
@@ -91,8 +104,10 @@ impl MbwrEquilibrium<'_> {
         liquid: &Interval,
         requested: Option<(f64, f64)>,
     ) -> Result<(Saturation, f64, f64)> {
-        let mut lo = vapor.low_pressure.max(liquid.low_pressure);
-        let mut hi = vapor.high_pressure.min(liquid.high_pressure);
+        let spinodal_lo = vapor.low_pressure.max(liquid.low_pressure);
+        let spinodal_hi = vapor.high_pressure.min(liquid.high_pressure);
+        let mut lo = spinodal_lo;
+        let mut hi = spinodal_hi;
         if let Some((a, b)) = requested {
             lo = lo.max(a);
             hi = hi.min(b);
@@ -107,6 +122,27 @@ impl MbwrEquilibrium<'_> {
             return Err(Error::NotConverged(
                 "overlapping MBWR branch pressure window",
             ));
+        }
+        // Near the critical point, direct subtraction of O(1) reduced chemical
+        // potentials loses significance before the narrow spinodal loop closes.
+        // Switch to the algebraically identical Maxwell equal-area integral
+        // ∫(P(rho) - P) / rho^2 drho / (R*T) in linear pressure when the full
+        // spinodal loop is narrow and the density span is compact.
+        if spinodal_hi > spinodal_lo && (spinodal_hi - spinodal_lo) < 1e-3 * spinodal_hi {
+            let p_mid = lo + 0.5 * (hi - lo);
+            if let (Ok(rv), Ok(rl)) = (self.root(p_mid, vapor), self.root(p_mid, liquid))
+                && rl > rv
+                && (rl - rv) < 0.25 * rv
+            {
+                return self.solve_pair_near_critical(
+                    vapor,
+                    liquid,
+                    lo,
+                    hi,
+                    spinodal_hi - spinodal_lo,
+                    requested.is_some(),
+                );
+            }
         }
         let residual = |p: f64| -> Result<(f64, f64, f64)> {
             let rv = self.root(p, vapor)?;
@@ -178,6 +214,115 @@ impl MbwrEquilibrium<'_> {
                 a + (b - a) * 0.5
             };
         }
+        Err(Error::NotConverged("MBWR saturation pressure"))
+    }
+
+    fn solve_pair_near_critical(
+        &self,
+        vapor: &Interval,
+        liquid: &Interval,
+        lo: f64,
+        hi: f64,
+        loop_width: f64,
+        explicit_window: bool,
+    ) -> Result<(Saturation, f64, f64)> {
+        let rt = R * self.prepared.temperature;
+        // Reject near-critical loops whose entire spinodal pressure span is not
+        // well above f64 pressure-polynomial roundoff (~10 * EPSILON * P), so
+        // coexistence endpoints and phase splits cannot drift into noise.
+        if loop_width <= 128.0 * f64::EPSILON * hi {
+            return Err(Error::NotConverged(
+                "MBWR coexistence pressure roundoff before chemical-potential closure",
+            ));
+        }
+        let residual = |p: f64| -> Result<(f64, f64, f64)> {
+            let rv = self.root(p, vapor)?;
+            let rl = self.root(p, liquid)?;
+            if rl <= rv {
+                return Err(Error::NotConverged("separated MBWR coexistence phases"));
+            }
+            let mid = 0.5 * (rv + rl);
+            let half = 0.5 * (rl - rv);
+            let mut sum = 0.0;
+            for &(x, w) in &GAUSS_LEGENDRE_16 {
+                let r_lo = mid - half * x;
+                let r_hi = mid + half * x;
+                let p_lo = self.prepared.pressure_density(r_lo)?.value;
+                let p_hi = self.prepared.pressure_density(r_hi)?.value;
+                sum += w * ((p_lo - p) / (r_lo * r_lo) + (p_hi - p) / (r_hi * r_hi));
+            }
+            let f = half * sum / rt;
+            if !f.is_finite() {
+                return Err(Error::InvalidInput(
+                    "non-finite MBWR coexistence chemical potential",
+                ));
+            }
+            Ok((f, rv, rl))
+        };
+        let fl_q = residual(lo)?;
+        let fh_q = residual(hi)?;
+        let mut fl = fl_q.0;
+        let fh = fh_q.0;
+        if explicit_window && fl == 0.0 {
+            return Ok((self.saturation_at(lo, fl_q)?, fl_q.1, fl_q.2));
+        }
+        if explicit_window && fh == 0.0 {
+            return Ok((self.saturation_at(hi, fh_q)?, fh_q.1, fh_q.2));
+        }
+        if !(fl > 0.0 && fh < 0.0) {
+            return Err(Error::NotConverged(
+                "MBWR coexistence chemical potential bracket",
+            ));
+        }
+        let mut a = lo;
+        let mut b = hi;
+        let mut p = a + 0.5 * (b - a);
+        for _ in 0..120 {
+            let q = residual(p)?;
+            let (f, rv, rl) = q;
+            let phase_gap = ((rl - rv) / rv).ln_1p();
+            let dv = 1.0 / rv - 1.0 / rl;
+            let dp_est = (f * rt / dv).abs();
+            let tol_mu = 2e-12 * phase_gap.max(1e-8);
+            let tol_p = 4.0 * f64::EPSILON * p;
+            let well_conditioned = dp_est <= 0.02 * loop_width;
+            if f.abs() <= tol_mu && dp_est <= tol_p && well_conditioned {
+                return Ok((self.saturation_at(p, q)?, rv, rl));
+            }
+            if b - a <= 8.0 * f64::EPSILON * p {
+                if f.abs() <= tol_mu && well_conditioned {
+                    return Ok((self.saturation_at(p, q)?, rv, rl));
+                }
+                return Err(Error::NotConverged(
+                    "MBWR coexistence pressure roundoff before chemical-potential closure",
+                ));
+            }
+            if f > 0.0 {
+                a = p;
+                fl = f;
+            } else {
+                b = p;
+            }
+            let dfdp = -dv / rt;
+            let newton = p - f / dfdp;
+            let next =
+                if dfdp.is_finite() && dfdp < 0.0 && newton.is_finite() && newton > a && newton < b
+                {
+                    newton
+                } else {
+                    a + 0.5 * (b - a)
+                };
+            if next == p || next == a || next == b {
+                if f.abs() <= tol_mu && well_conditioned {
+                    return Ok((self.saturation_at(p, q)?, rv, rl));
+                }
+                return Err(Error::NotConverged(
+                    "MBWR coexistence pressure roundoff before chemical-potential closure",
+                ));
+            }
+            p = next;
+        }
+        let _ = fl;
         Err(Error::NotConverged("MBWR saturation pressure"))
     }
 

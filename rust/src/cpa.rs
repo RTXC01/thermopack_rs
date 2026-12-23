@@ -906,6 +906,28 @@ impl Cpa {
         Ok(h)
     }
 
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9],
+    /// combining cubic and association contributions.
+    pub fn fres_vvv(&self, temperature: f64, volume: f64, moles: &[f64]) -> Result<f64> {
+        let (total, v_unit, composition) =
+            validate_tvn(self.num_components(), temperature, volume, moles)?;
+        let cubic_state = self.cubic.prepare(temperature, &composition)?;
+        let d2p_dv2_unit = cubic_state.pressure_second_derivative(v_unit)?;
+        let ideal_d2p_unit = 2.0 * RGAS * temperature / (v_unit * v_unit * v_unit);
+        let cubic_vvv_u = (ideal_d2p_unit - d2p_dv2_unit) / (RGAS * temperature);
+        let assoc_vvv_u = if self.assoc.has_sites() {
+            let rdf = CpaRdfProvider::new(self, v_unit, &composition)?;
+            association::assoc_fres_vvv(&self.assoc, &rdf, temperature, v_unit, &composition)?
+        } else {
+            0.0
+        };
+        let f_vvv = (cubic_vvv_u + assoc_vvv_u) / (total * total);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite CPA F_VVV"));
+        }
+        Ok(f_vvv)
+    }
+
     /// Solve for non-bonded site fractions `X_k` at `(T, V, n)`.
     pub fn solve_assoc_x_k(
         &self,
@@ -1409,6 +1431,56 @@ impl AssociationRdfProvider for CpaRdfProvider<'_> {
             covol: self.covol(i, j),
             covol_t: 0.0,
             covol_tt: 0.0,
+        })
+    }
+
+    fn rdf_volume_third(
+        &self,
+        i: usize,
+        j: usize,
+    ) -> Result<crate::association::AssocRdfVolumeThird> {
+        let eta = self.eta;
+        let (g, g_eta, g_eta2, g_eta3) = if self.model.simplified_rdf {
+            let d1 = 1.0 / (1.0 - 1.9 * eta);
+            let d2 = d1 * d1;
+            let d3 = d2 * d1;
+            let d4 = d2 * d2;
+            (
+                d1,
+                1.9 * d2,
+                2.0 * 1.9 * 1.9 * d3,
+                6.0 * 1.9 * 1.9 * 1.9 * d4,
+            )
+        } else {
+            let d1 = 1.0 / (1.0 - eta);
+            let d2 = d1 * d1;
+            let d3 = d2 * d1;
+            let d4 = d2 * d2;
+            let d5 = d4 * d1;
+            let d6 = d3 * d3;
+            (
+                (1.0 - 0.5 * eta) * d3,
+                (2.5 - eta) * d4,
+                (9.0 - 3.0 * eta) * d5,
+                (42.0 - 12.0 * eta) * d6,
+            )
+        };
+        let inv_v = 1.0 / self.v_unit;
+        let inv_v2 = inv_v * inv_v;
+        let inv_v3 = inv_v2 * inv_v;
+        let eta_v = -eta * inv_v;
+        let eta_vv = 2.0 * eta * inv_v2;
+        let eta_vvv = -6.0 * eta * inv_v3;
+        let g_v = g_eta * eta_v;
+        let g_vv = g_eta2 * eta_v * eta_v + g_eta * eta_vv;
+        let g_vvv =
+            g_eta3 * eta_v * eta_v * eta_v + 3.0 * g_eta2 * eta_v * eta_vv + g_eta * eta_vvv;
+        Ok(crate::association::AssocRdfVolumeThird {
+            covol: self.covol(i, j),
+            g,
+            g_v,
+            g_vv,
+            g_vvv,
         })
     }
 }

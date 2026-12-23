@@ -121,12 +121,69 @@ pub struct MultiparameterState {
     pub baseline_speed_of_sound: Option<f64>,
 }
 
+/// Thermodynamic enthalpy/entropy reference state for multiparameter EOS
+/// (`eoslibinit::init_multiparameter` `ref_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeosReferenceState {
+    /// Original EOS fit ideal-gas reference (`"DEFAULT"`).
+    #[default]
+    Default,
+    /// International Institute of Refrigeration (`"IIR"`): saturated liquid at
+    /// `273.15 K` (`0 C`) with `h = 200 kJ/kg` and `s = 1 kJ/(kg K)`.
+    Iir,
+    /// Normal Boiling Point (`"NBP"`): saturated liquid at `P = 101_325 Pa`
+    /// (`1 atm`) with `h = 0` and `s = 0`.
+    Nbp,
+    /// ASHRAE (`"ASHRAE"`): saturated liquid at `233.15 K` (`-40 C`) with
+    /// `h = 0` and `s = 0`.
+    Ashrae,
+    /// Ideal Gas (`"IDGAS"`): ideal gas at `298.15 K`, `101_325 Pa` with
+    /// `h = 0` and `s = 0`.
+    Idgas,
+    /// Triple Point (`"TRIPLE_POINT"`): saturated liquid at the fluid's stored
+    /// triple-point temperature with `h = 0` and `s = 0`.
+    TriplePoint,
+}
+
+impl MeosReferenceState {
+    /// Parse a ThermoPack `init_multiparameter` `ref_state` string (case-insensitive).
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "" | "DEFAULT" => Ok(Self::Default),
+            "IIR" => Ok(Self::Iir),
+            "NBP" => Ok(Self::Nbp),
+            "ASHRAE" => Ok(Self::Ashrae),
+            "IDGAS" => Ok(Self::Idgas),
+            "TRIPLE_POINT" | "TRIPLEPOINT" => Ok(Self::TriplePoint),
+            other => Err(Error::UnsupportedDetail(format!(
+                "unknown multiparameter reference state: {other}"
+            ))),
+        }
+    }
+
+    /// Canonical ThermoPack label for this reference state.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "DEFAULT",
+            Self::Iir => "IIR",
+            Self::Nbp => "NBP",
+            Self::Ashrae => "ASHRAE",
+            Self::Idgas => "IDGAS",
+            Self::TriplePoint => "TRIPLE_POINT",
+        }
+    }
+}
+
 /// NIST Multiparameter equation of state for a pure fluid.
 #[derive(Debug, Clone, Copy)]
 pub struct Multiparameter {
     record: MultiparameterRecord,
     gas_constant: f64,
     lj: Option<LennardJonesParameters>,
+    reference_state: MeosReferenceState,
+    /// Additive shift to `alpha0`: `delta_alpha0 = ref_c0 + ref_c1 * tau`.
+    ref_c0: f64,
+    ref_c1: f64,
 }
 
 impl Multiparameter {
@@ -139,7 +196,140 @@ impl Multiparameter {
             record: *record,
             gas_constant: R,
             lj: None,
+            reference_state: MeosReferenceState::Default,
+            ref_c0: 0.0,
+            ref_c1: 0.0,
         })
+    }
+
+    /// Create a new multiparameter EOS and apply a thermodynamic enthalpy/entropy
+    /// reference state (`"DEFAULT"`, `"IIR"`, `"NBP"`, `"ASHRAE"`, `"IDGAS"`,
+    /// `"TRIPLE_POINT"`).
+    pub fn with_reference_state(fluid_name: &str, ref_state: MeosReferenceState) -> Result<Self> {
+        let mut model = Self::new(fluid_name)?;
+        model.set_reference_state(ref_state)?;
+        Ok(model)
+    }
+
+    /// Active enthalpy/entropy reference state.
+    pub fn reference_state(&self) -> MeosReferenceState {
+        self.reference_state
+    }
+
+    /// Linear ideal-Helmholtz reference shift `(c0, c1)` where
+    /// `delta_alpha0 = c0 + c1 * tau`, shifting molar enthalpy by `R * Tc * c1`
+    /// and molar entropy by `-R * c0`.
+    pub fn reference_shift(&self) -> (f64, f64) {
+        (self.ref_c0, self.ref_c1)
+    }
+
+    /// Apply a standard enthalpy/entropy reference state (`IIR`, `NBP`, `ASHRAE`,
+    /// `IDGAS`, `TRIPLE_POINT`, or `DEFAULT`).
+    ///
+    /// Atomic: if the requested reference state is invalid for this fluid (for
+    /// example, `IIR` at `273.15 K` on supercritical hydrogen), the model is left
+    /// unchanged.
+    pub fn set_reference_state(&mut self, ref_state: MeosReferenceState) -> Result<()> {
+        if ref_state == MeosReferenceState::Default {
+            self.reference_state = MeosReferenceState::Default;
+            self.ref_c0 = 0.0;
+            self.ref_c1 = 0.0;
+            return Ok(());
+        }
+        if self.gas_constant == 1.0 && self.lj.is_none() {
+            return Err(Error::Unsupported(
+                "SI reference states are not defined for reduced dimensionless LJTS units",
+            ));
+        }
+        // Compute shifts relative to the unshifted baseline model so repeated
+        // reference changes accumulate zero rounding drift.
+        let mut base = *self;
+        base.reference_state = MeosReferenceState::Default;
+        base.ref_c0 = 0.0;
+        base.ref_c1 = 0.0;
+
+        let rgas = base.gas_constant;
+        let tc = base.record.tc;
+        let t_triple = base.record.t_triple;
+        let mass = base.record.molar_mass;
+
+        let (h_cur, s_cur, h_target, s_target) = match ref_state {
+            MeosReferenceState::Default => unreachable!(),
+            MeosReferenceState::Idgas => {
+                let t_ref = 298.15;
+                let p_ref = 101_325.0;
+                let v_id = rgas * t_ref / p_ref;
+                let prep = base.prepare(t_ref)?;
+                let id = prep.ideal_jet(v_id)?;
+                let h_id = rgas * t_ref * (1.0 + id.d_tau);
+                let s_id = rgas * (id.d_tau - id.alpha);
+                (h_id, s_id, 0.0, 0.0)
+            }
+            MeosReferenceState::Iir => {
+                let t_ref = 273.15;
+                if t_ref >= tc || (t_triple > 0.0 && t_ref < t_triple) {
+                    return Err(Error::InvalidInput(
+                        "IIR reference temperature (273.15 K) is outside liquid-vapor coexistence range",
+                    ));
+                }
+                let sat = base.saturation_pressure(t_ref)?;
+                let st = base.prepare(t_ref)?.state(sat.liquid_volume)?;
+                (st.enthalpy, st.entropy, 200_000.0 * mass, 1_000.0 * mass)
+            }
+            MeosReferenceState::Ashrae => {
+                let t_ref = 233.15;
+                if t_ref >= tc || (t_triple > 0.0 && t_ref < t_triple) {
+                    return Err(Error::InvalidInput(
+                        "ASHRAE reference temperature (233.15 K) is outside liquid-vapor coexistence range",
+                    ));
+                }
+                let sat = base.saturation_pressure(t_ref)?;
+                let st = base.prepare(t_ref)?.state(sat.liquid_volume)?;
+                (st.enthalpy, st.entropy, 0.0, 0.0)
+            }
+            MeosReferenceState::Nbp => {
+                let p_ref = 101_325.0;
+                if p_ref >= base.record.pc
+                    || (base.record.p_triple > 0.0 && p_ref < base.record.p_triple)
+                {
+                    return Err(Error::InvalidInput(
+                        "NBP reference pressure (101325 Pa) is outside liquid-vapor coexistence range",
+                    ));
+                }
+                let sat = base.saturation_temperature(p_ref)?;
+                let st = base.prepare(sat.temperature)?.state(sat.liquid_volume)?;
+                (st.enthalpy, st.entropy, 0.0, 0.0)
+            }
+            MeosReferenceState::TriplePoint => {
+                if !t_triple.is_finite() || t_triple <= 0.0 || t_triple >= tc {
+                    return Err(Error::InvalidInput(
+                        "triple-point reference temperature is unavailable or out of range",
+                    ));
+                }
+                let prep = base.prepare(t_triple)?;
+                let v_liq = match base.saturation_pressure(t_triple) {
+                    Ok(sat) => sat.liquid_volume,
+                    Err(_) if self.record.p_triple > 0.0 && self.record.p_triple.is_finite() => {
+                        prep.volume(self.record.p_triple, Phase::Liquid)?
+                    }
+                    Err(err) => return Err(err),
+                };
+                let st = prep.state(v_liq)?;
+                (st.enthalpy, st.entropy, 0.0, 0.0)
+            }
+        };
+
+        let dc1 = (h_target - h_cur) / (rgas * tc);
+        let dc0 = -(s_target - s_cur) / rgas;
+        if !dc0.is_finite() || !dc1.is_finite() {
+            return Err(Error::NotConverged(
+                "non-finite multiparameter reference shift",
+            ));
+        }
+        self.reference_state = ref_state;
+        self.ref_c0 = dc0;
+        self.ref_c1 = dc1;
+        Ok(())
     }
 
     /// Access the underlying fluid record metadata.
@@ -244,6 +434,9 @@ impl Multiparameter {
             record,
             gas_constant: 1.,
             lj: None,
+            reference_state: MeosReferenceState::Default,
+            ref_c0: 0.0,
+            ref_c1: 0.0,
         }
     }
 
@@ -364,7 +557,7 @@ impl<'a> PreparedMultiparameter<'a> {
     fn ideal_at_delta(&self, delta: f64) -> Result<HelmholtzJet> {
         let tau = self.tau;
 
-        match self.eos.record.ideal {
+        let mut jet = match self.eos.record.ideal {
             IdealGasHelmholtz::Einstein { c_tau, a, b, v: vi } => {
                 let mut jet = HelmholtzJet {
                     alpha: delta.ln() + c_tau * tau.ln() + a[0] + a[1] * tau,
@@ -382,12 +575,12 @@ impl<'a> PreparedMultiparameter<'a> {
                     jet.d_tautau -=
                         tau * tau * v_coef * bi * bi * exp_term / (one_minus_exp * one_minus_exp);
                 }
-                Ok(jet)
+                jet
             }
             IdealGasHelmholtz::PowerLaw { a } => {
                 let tau_m05 = tau.powf(-0.5);
                 let tau_m075 = tau.powf(-0.75);
-                let jet = HelmholtzJet {
+                HelmholtzJet {
                     alpha: a[0]
                         + a[1] * tau
                         + a[2] * tau.ln()
@@ -399,10 +592,14 @@ impl<'a> PreparedMultiparameter<'a> {
                     d_tau: a[1] * tau + a[2] - 0.5 * a[3] * tau_m05 - 0.75 * a[4] * tau_m075,
                     d_tautau: -a[2] + 0.75 * a[3] * tau_m05 + 1.3125 * a[4] * tau_m075,
                     d_deltatau: 0.0,
-                };
-                Ok(jet)
+                }
             }
+        };
+        if self.eos.ref_c0 != 0.0 || self.eos.ref_c1 != 0.0 {
+            jet.alpha += self.eos.ref_c0 + self.eos.ref_c1 * tau;
+            jet.d_tau += self.eos.ref_c1 * tau;
         }
+        Ok(jet)
     }
 
     /// Calculate the residual reduced Helmholtz energy jet at molar volume `v` (m^3/mol).
@@ -565,6 +762,10 @@ impl<'a> PreparedMultiparameter<'a> {
     }
 
     /// Reduced extensive ideal F=Aideal/(RT) and all first/second T/V/n derivatives.
+    ///
+    /// Evaluates the exact logarithmic density dependence directly from `ideal_cache`
+    /// (`alpha0(T, rho) = alpha0_T(tau) + ln(n) - ln(V) - ln(rho_c)`), so representable
+    /// trace mole numbers (e.g. `1e-160 mol`) remain finite without dividing by `rho^2`.
     pub fn ideal_helmholtz(
         &self,
         volume: f64,
@@ -572,8 +773,35 @@ impl<'a> PreparedMultiparameter<'a> {
     ) -> Result<crate::helmholtz::PureHelmholtz> {
         positive(volume, "total volume")?;
         positive(moles, "mole number")?;
-        let v = volume / moles;
-        self.extensive_jet(self.ideal_jet(v)?, volume, moles)
+        let a = self.ideal_cache;
+        let alpha = a.alpha + moles.ln() - volume.ln() - self.eos.record.rc.ln();
+        let inv_t = 1.0 / self.temperature;
+        let inv_v = 1.0 / volume;
+        let a_t = -a.d_tau * inv_t;
+        let a_tt = (a.d_tautau + 2.0 * a.d_tau) * (inv_t * inv_t);
+        let h = crate::helmholtz::PureHelmholtz {
+            value: moles * alpha,
+            dt: moles * a_t,
+            dv: -moles * inv_v,
+            dn: alpha + 1.0,
+            dtt: moles * a_tt,
+            dtv: 0.0,
+            dtn: a_t,
+            dvv: moles * (inv_v * inv_v),
+            dvn: -inv_v,
+            dnn: 1.0 / moles,
+        };
+        if ![
+            h.value, h.dt, h.dv, h.dn, h.dtt, h.dtv, h.dtn, h.dvv, h.dvn, h.dnn,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Err(Error::InvalidInput(
+                "non-finite extensive Helmholtz derivatives",
+            ));
+        }
+        Ok(h)
     }
 
     fn extensive_jet(

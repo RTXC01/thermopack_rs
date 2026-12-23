@@ -63,6 +63,21 @@ pub enum MbwrDensityPath {
     OtherPhaseNewton,
     BareNewtonFallback,
     LegacyTplibFallback,
+    /// Metastable spinodal extremum located by `find_extremum` when `meta_extrem` is requested.
+    MetaExtremum,
+    /// Mechanically stable root recovered from the bounded equilibrium branch solver.
+    BoundedPhysicalFallback,
+}
+
+/// Result of `mbwr::find_extremum` (`dP/drho = 0` spinodal extremum search).
+/// Density is in `mol/m^3`, pressure in `Pa`, and `pressure_density_derivative` in `Pa/(mol/m^3)`.
+#[derive(Debug, Clone, Copy)]
+pub struct MbwrExtremumResult {
+    pub found: bool,
+    pub density: f64,
+    pub pressure: f64,
+    pub pressure_density_derivative: f64,
+    pub iterations: usize,
 }
 /// Finite original last iterate and phase flag. A finite return is not
 /// necessarily a converged, positive, or mechanically stable density.
@@ -179,6 +194,46 @@ impl Mbwr {
     ) -> Result<MbwrDensityIteration> {
         self.prepare_baseline_density(t, critical)?
             .density(p, phase)
+    }
+
+    /// Repaired `meta_extrem` density solve (`src/mbwr.f90:MBWR_density` with
+    /// `meta_extrem = .true.`), returning the metastable spinodal extremum when
+    /// no root exists in the requested phase instead of Fortran's overwritten `-1`.
+    pub fn density_meta_extrem(
+        &self,
+        t: f64,
+        p: f64,
+        phase: Phase,
+        critical: MbwrDensityParameters,
+    ) -> Result<MbwrDensityIteration> {
+        self.prepare_baseline_density(t, critical)?
+            .density_meta_extrem(p, phase)
+    }
+
+    /// Physical SI `MBWR_stableDensity`: compares the vapor and liquid iterates
+    /// from `MBWR_density` using physical SI residual Gibbs energy (`V = 1 / rho_SI`)
+    /// and returns the lower-Gibbs density iteration (`mol/m^3`).
+    pub fn stable_density(
+        &self,
+        t: f64,
+        p: f64,
+        critical: MbwrDensityParameters,
+    ) -> Result<MbwrDensityIteration> {
+        self.prepare_baseline_density(t, critical)?
+            .stable_density(p, self)
+    }
+
+    /// Exact-source `MBWR_stableDensity` compatibility (`src/mbwr_additional.f90:215-242`),
+    /// preserving the upstream `V = 1 / rho_mol_L` unit bug in the `MBWR_Gres`
+    /// comparison. Returned `density` is converted to SI `mol/m^3` (`1000 * rho_mol_L`).
+    pub fn baseline_stable_density(
+        &self,
+        t: f64,
+        p: f64,
+        critical: MbwrDensityParameters,
+    ) -> Result<MbwrDensityIteration> {
+        self.prepare_baseline_density(t, critical)?
+            .baseline_stable_density(p, self)
     }
 }
 
@@ -537,5 +592,407 @@ impl PreparedMbwrDensity {
             mechanically_stable: rho > 0. && q[1] >= 0.,
             path,
         })
+    }
+
+    fn extrema_search_is_diverging(
+        phase: Phase,
+        drho: f64,
+        prho_old: f64,
+        prho: f64,
+        dpdrho: f64,
+        p_in: f64,
+    ) -> bool {
+        match phase {
+            Phase::Vapor => {
+                prho < 0.0 || ((prho - prho_old) / drho < dpdrho && drho > 0.0) || prho > p_in
+            }
+            Phase::Liquid => {
+                // Note: pinned Fortran `src/mbwr.f90:1443` has an inverted convexity
+                // inequality (`(prho - prho_old)/drho > dpdrho .and. drho < 0`), which
+                // holds identically on every convex liquid branch (`d^2P/drho^2 > 0`)
+                // and causes `find_extremum(..., LIQPH)` to halve `drho` until exit at
+                // `rho_init`. Using `<` restores the intended liquid spinodal search.
+                prho < 0.0 || ((prho - prho_old) / drho < dpdrho && drho < 0.0) || prho < p_in
+            }
+            Phase::MinimumGibbs => false,
+        }
+    }
+
+    fn is_certified_spinodal(&self, p_in: f64, phase: Phase, rho_mol_l: f64, q: [f64; 3]) -> bool {
+        if !rho_mol_l.is_finite()
+            || rho_mol_l <= 0.0
+            || !q[0].is_finite()
+            || !q[1].is_finite()
+            || !q[2].is_finite()
+        {
+            return false;
+        }
+        let branch_ok = match phase {
+            Phase::Vapor => q[2] < 0.0 && (0.0..=p_in).contains(&q[0]),
+            Phase::Liquid => q[2] > 0.0,
+            Phase::MinimumGibbs => false,
+        };
+        if !branch_ok {
+            return false;
+        }
+        let scale = (KR * self.t)
+            .max(q[0].abs() / rho_mol_l)
+            .max(rho_mol_l * q[2].abs());
+        scale.is_finite() && scale > 0.0 && q[1].abs() <= 1.0e-7 * scale
+    }
+
+    fn find_extremum_backend(&self, p_in: f64, phase: Phase, rho_init: f64) -> (bool, f64, usize) {
+        const MAX_ITER_EXTR: usize = 100;
+        let rho_extrem_rel_tol = f64::EPSILON * 1000.0;
+        let (mut gradient_descent_drho, mut newton_max_drho, s) = match phase {
+            Phase::Liquid => (rho_init / 10.0, rho_init / 10.0, 1.0),
+            Phase::Vapor => (3.0, 3.0, -1.0),
+            Phase::MinimumGibbs => return (false, rho_init, 0),
+        };
+        let mut rho = rho_init;
+        let mut drho = 0.0;
+        let mut prho = 0.0;
+        let mut dpdrho = 0.0;
+        let mut n_iter = 0usize;
+        let found_extrem;
+        loop {
+            n_iter += 1;
+            let prho_old = prho;
+            let dpdrho_old = dpdrho;
+            let q = self.pressure::<true>(rho);
+            prho = q[0];
+            dpdrho = q[1];
+            let d2pdrho2 = q[2];
+
+            if n_iter > 1
+                && Self::extrema_search_is_diverging(phase, drho, prho_old, prho, dpdrho, p_in)
+            {
+                drho *= 0.5;
+                rho -= drho;
+                prho = prho_old;
+                dpdrho = dpdrho_old;
+                gradient_descent_drho *= 0.5;
+                newton_max_drho *= 0.5;
+                if n_iter >= MAX_ITER_EXTR {
+                    found_extrem = false;
+                    break;
+                }
+                continue;
+            }
+
+            if (phase == Phase::Vapor && d2pdrho2 < 0.0)
+                || (phase == Phase::Liquid && d2pdrho2 > 0.0)
+            {
+                drho = -dpdrho / d2pdrho2;
+                if drho.abs() > newton_max_drho {
+                    drho = newton_max_drho.copysign(drho);
+                }
+            } else {
+                drho = -s * 1.0_f64.copysign(dpdrho) * gradient_descent_drho;
+            }
+            rho += drho;
+            if (drho / rho).abs() < rho_extrem_rel_tol {
+                let q_final = self.pressure::<true>(rho);
+                found_extrem = self.is_certified_spinodal(p_in, phase, rho, q_final);
+                break;
+            } else if n_iter >= MAX_ITER_EXTR
+                || (phase == Phase::Liquid && rho < 0.0)
+                || (n_iter == 1
+                    && ((phase == Phase::Liquid && drho > 0.0)
+                        || (phase == Phase::Vapor && drho < 0.0)))
+            {
+                found_extrem = false;
+                break;
+            } else if phase == Phase::Liquid && prho < 0.0 && dpdrho > 0.0 {
+                // Only declare a spinodal if the iterate actually satisfies the
+                // conditioned dP/drho = 0 residual and liquid convexity d^2P/drho^2 > 0.
+                let q_final = self.pressure::<true>(rho);
+                found_extrem = self.is_certified_spinodal(p_in, phase, rho, q_final);
+                break;
+            }
+        }
+        (found_extrem, rho, n_iter)
+    }
+
+    /// Direct port of `src/mbwr.f90:find_extremum` locating the metastable spinodal
+    /// extremum (`dP/drho = 0`) from an explicit SI initial density `[mol/m^3]`.
+    /// A reported vapor extremum has pressure in `[0, p]`.
+    pub fn find_extremum(
+        &self,
+        p: f64,
+        phase: Phase,
+        initial_density: f64,
+    ) -> Result<MbwrExtremumResult> {
+        positive(p, "pressure")?;
+        positive(initial_density, "initial density")?;
+        if phase == Phase::MinimumGibbs {
+            return Err(Error::InvalidInput(
+                "MBWR find_extremum requires liquid or vapor phase",
+            ));
+        }
+        let (found, rho_mol_l, iterations) =
+            self.find_extremum_backend(p, phase, initial_density * 1e-3);
+        let q = self.pressure::<false>(rho_mol_l);
+        let density = rho_mol_l * 1000.0;
+        let pressure_density_derivative = q[1] * 1e-3;
+        if ![density, q[0], pressure_density_derivative]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(Error::NotConverged("non-finite MBWR extremum iterate"));
+        }
+        Ok(MbwrExtremumResult {
+            found,
+            density,
+            pressure: q[0],
+            pressure_density_derivative,
+            iterations,
+        })
+    }
+
+    /// Repaired `meta_extrem` density solver corresponding to `src/mbwr.f90:MBWR_density`
+    /// with `meta_extrem = .true.`.
+    ///
+    /// In pinned Fortran (`d68c794`), `newton_density` overwrites the output of
+    /// `find_extremum` with `rho_new = -1`, and `MBWR_density`'s `redT < 1.005`
+    /// branch omits `meta_extrem` and can leave `MBWR_dens` unassigned. This method
+    /// fixes both defects so a missing root in the requested phase cleanly returns
+    /// the located spinodal extremum (`MbwrDensityPath::MetaExtremum`) when found.
+    pub fn density_meta_extrem(&self, p: f64, requested: Phase) -> Result<MbwrDensityIteration> {
+        positive(p, "pressure")?;
+        if requested == Phase::MinimumGibbs {
+            return Err(Error::InvalidInput(
+                "MBWR meta_extrem density requires liquid or vapor seed",
+            ));
+        }
+        let tr = self.t / self.critical.critical_temperature;
+        let vapor = if p < 100.0 { 1e-12 } else { 1e-6 };
+        let (rho_init, known) = if requested == Phase::Liquid {
+            let mut guess = self.liquid_guess(p) * 1.35;
+            let mut q = self.pressure::<true>(guess);
+            if tr < 1.005 && (q[0] < p || q[1] < 0.0 || q[2] < 0.0) {
+                guess = 40.0;
+                q = self.pressure::<false>(guess);
+                let mut steps = 0;
+                while q[0] < p && q[1] > 0.0 && steps < 64 {
+                    guess *= 1.3;
+                    q = self.pressure::<false>(guess);
+                    steps += 1;
+                }
+                let mut down_steps = 0;
+                while (q[0] > 10.0 * p || q[1] < 0.0) && down_steps < 64 {
+                    guess *= 0.7;
+                    q = self.pressure::<false>(guess);
+                    down_steps += 1;
+                }
+            }
+            (guess, Some(q))
+        } else {
+            (vapor, None)
+        };
+
+        let mut rho = self.newton(p, rho_init, requested, known);
+        let mut phase = requested;
+        let mut path = MbwrDensityPath::RequestedPhaseNewton;
+        if rho < 0.0 {
+            let (found, rho_ext, _) = self.find_extremum_backend(p, requested, rho_init);
+            if found && rho_ext.is_finite() && rho_ext > 0.0 {
+                rho = rho_ext;
+                path = MbwrDensityPath::MetaExtremum;
+            } else {
+                // Fall back to the standard other-phase / bare-newton / legacy chain.
+                return self.density(p, requested);
+            }
+        }
+        let q = self.pressure::<false>(rho);
+        let relative = (q[0] - p) / p;
+        let density = rho * 1000.0;
+        let pressure_density_derivative = q[1] * 1e-3;
+        if [density, q[0], pressure_density_derivative, relative]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(Error::NotConverged(
+                "non-finite MBWR meta_extrem density iterate",
+            ));
+        }
+        if path != MbwrDensityPath::MetaExtremum {
+            phase = requested;
+        }
+        Ok(MbwrDensityIteration {
+            density,
+            phase,
+            pressure: q[0],
+            pressure_density_derivative,
+            relative_pressure_error: relative,
+            pressure_converged: relative.abs() <= P_EPS,
+            mechanically_stable: rho > 0.0 && q[1] >= 0.0,
+            path,
+        })
+    }
+
+    fn is_valid_physical_root(d: &MbwrDensityIteration) -> bool {
+        d.density.is_finite()
+            && d.density > 0.0
+            && d.pressure.is_finite()
+            && d.pressure_density_derivative.is_finite()
+            && d.relative_pressure_error.is_finite()
+            && d.pressure_converged
+            && d.mechanically_stable
+    }
+
+    fn physical_iteration_from_density(
+        &self,
+        p: f64,
+        density_si: f64,
+        phase: Phase,
+        path: MbwrDensityPath,
+    ) -> Option<MbwrDensityIteration> {
+        if !density_si.is_finite() || density_si <= 0.0 {
+            return None;
+        }
+        let q = self.pressure::<false>(density_si * 1e-3);
+        let relative = (q[0] - p) / p;
+        let dp_drho_si = q[1] * 1e-3;
+        let iter = MbwrDensityIteration {
+            density: density_si,
+            phase,
+            pressure: q[0],
+            pressure_density_derivative: dp_drho_si,
+            relative_pressure_error: relative,
+            pressure_converged: relative.abs() <= P_EPS,
+            mechanically_stable: density_si > 0.0 && q[1] >= 0.0,
+            path,
+        };
+        Self::is_valid_physical_root(&iter).then_some(iter)
+    }
+
+    /// Physical SI `MBWR_stableDensity`: selects the lowest physical SI residual
+    /// Gibbs energy `G^res(T, P, V = 1/rho_SI, n = 1)` among positive,
+    /// pressure-closing, mechanically stable roots.
+    ///
+    /// Legacy vapor/liquid seeds are filtered for positivity, pressure closure,
+    /// and mechanical stability before comparison. Whenever either seed fails
+    /// those checks, the bounded physical equilibrium solver is queried so
+    /// unstable or unclosed legacy iterates are never returned as physical roots.
+    pub fn stable_density(&self, p: f64, model: &Mbwr) -> Result<MbwrDensityIteration> {
+        positive(p, "pressure")?;
+        let vap = self
+            .density(p, Phase::Vapor)
+            .ok()
+            .filter(Self::is_valid_physical_root);
+        let liq = self
+            .density(p, Phase::Liquid)
+            .ok()
+            .filter(Self::is_valid_physical_root);
+
+        if let (Some(v), Some(l)) = (vap, liq) {
+            if (v.density - l.density).abs() <= 1e-12 * v.density.max(l.density) {
+                return Ok(l);
+            }
+            let g_vap = self.mbwr_gres(model, p, 1.0 / v.density, false)?;
+            let g_liq = self.mbwr_gres(model, p, 1.0 / l.density, false)?;
+            return Ok(if g_vap < g_liq { v } else { l });
+        }
+
+        // At least one legacy seed was invalid, unclosed, or mechanically unstable:
+        // collect all stable roots from the bounded physical equilibrium solver.
+        let mut candidates: Vec<MbwrDensityIteration> = Vec::with_capacity(4);
+        if let Some(v) = vap {
+            candidates.push(v);
+        }
+        if let Some(l) = liq {
+            candidates.push(l);
+        }
+        let rhoc = self.critical.critical_density;
+        for &mult in &[4.5_f64, 6.0, 8.0] {
+            let max_rho = mult * rhoc;
+            if let Ok(eq) = model.prepare_equilibrium(self.t, max_rho)
+                && let Ok(roots) = eq.densities(p)
+            {
+                let multi = roots.len() > 1;
+                for (idx, &rho_si) in roots.iter().enumerate() {
+                    let phase = if multi {
+                        if idx == 0 {
+                            Phase::Vapor
+                        } else {
+                            Phase::Liquid
+                        }
+                    } else if rho_si >= rhoc {
+                        Phase::Liquid
+                    } else {
+                        Phase::Vapor
+                    };
+                    if let Some(cand) = self.physical_iteration_from_density(
+                        p,
+                        rho_si,
+                        phase,
+                        MbwrDensityPath::BoundedPhysicalFallback,
+                    ) && !candidates.iter().any(|c| {
+                        (c.density - cand.density).abs() <= 1e-12 * c.density.max(cand.density)
+                    }) {
+                        candidates.push(cand);
+                    }
+                }
+                if !candidates.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let mut best: Option<(f64, MbwrDensityIteration)> = None;
+        for cand in candidates {
+            if let Ok(g) = self.mbwr_gres(model, p, 1.0 / cand.density, false)
+                && best.is_none_or(|(gb, _)| g < gb)
+            {
+                best = Some((g, cand));
+            }
+        }
+        best.map(|(_, cand)| cand).ok_or(Error::NoPhysicalRoot)
+    }
+
+    /// Exact-source `MBWR_stableDensity` compatibility (`src/mbwr_additional.f90:215-242`).
+    ///
+    /// Preserves the upstream unit discrepancy where `MBWR_density`'s `mol/L`
+    /// outputs are inverted directly as `V = 1 / rho_mol_L` and passed to
+    /// `MBWR_Gres` (which treats `V` as `m^3/mol`, a factor of 1000 larger).
+    pub fn baseline_stable_density(&self, p: f64, model: &Mbwr) -> Result<MbwrDensityIteration> {
+        let vap = self.density(p, Phase::Vapor)?;
+        if vap.phase == Phase::Liquid {
+            return Ok(vap);
+        }
+        let liq = self.density(p, Phase::Liquid)?;
+        let rho_vap_mol_l = vap.density * 1e-3;
+        let rho_liq_mol_l = liq.density * 1e-3;
+        let g_vap = self.mbwr_gres(model, p, 1.0 / rho_vap_mol_l, true)?;
+        let g_liq = self.mbwr_gres(model, p, 1.0 / rho_liq_mol_l, true)?;
+        if g_vap < g_liq { Ok(vap) } else { Ok(liq) }
+    }
+
+    fn mbwr_gres(
+        &self,
+        model: &Mbwr,
+        p: f64,
+        volume_m3_per_mol: f64,
+        baseline: bool,
+    ) -> Result<f64> {
+        positive(volume_m3_per_mol, "volume for MBWR_Gres")?;
+        let f_res = if baseline {
+            model
+                .baseline_residual_helmholtz(self.t, volume_m3_per_mol, 1.0)?
+                .value
+        } else {
+            model
+                .residual_helmholtz(self.t, volume_m3_per_mol, 1.0)?
+                .value
+        };
+        let rt = R * self.t;
+        let z = p * volume_m3_per_mol / rt;
+        positive(z, "compressibility factor in MBWR_Gres")?;
+        let g = rt * (f_res + z - 1.0 - z.ln());
+        if !g.is_finite() {
+            return Err(Error::NotConverged("non-finite MBWR_Gres"));
+        }
+        Ok(g)
     }
 }

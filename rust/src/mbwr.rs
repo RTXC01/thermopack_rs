@@ -82,12 +82,13 @@ pub use equilibrium::MbwrEquilibrium;
 #[path = "mbwr_density.rs"]
 mod density;
 pub use density::{
-    MbwrDensityIteration, MbwrDensityParameters, MbwrDensityPath, PreparedMbwrDensity,
+    MbwrDensityIteration, MbwrDensityParameters, MbwrDensityPath, MbwrExtremumResult,
+    PreparedMbwrDensity,
 };
 pub use properties::{MbwrResidualTp, MbwrTpDerivatives, MbwrTpQuantity};
 #[path = "mbwr_initialization.rs"]
 mod initialization;
-pub use initialization::MbwrInitialization;
+pub use initialization::{MbwrInitialization, MbwrMetadataStatus};
 pub fn mbwr_records() -> &'static [MbwrRecord] {
     data::RECORDS
 }
@@ -518,6 +519,34 @@ impl PreparedMbwr<'_> {
             return Err(Error::InvalidInput("non-finite MBWR pressure derivatives"));
         }
         Ok(p)
+    }
+
+    /// Analytic third volume derivative `F_VVV = d^3(A_res/(R*T))/dV^3` [mol/m^9].
+    pub fn fres_vvv(&self, volume: f64, moles: f64) -> Result<f64> {
+        positive(volume, "volume")?;
+        positive(moles, "moles")?;
+        let rho = moles / volume;
+        let r = rho * 1e-3;
+        let r2 = r * r;
+        let gamma = self.model.gamma;
+        let exp = (-gamma * r2).exp();
+        let b = horner(&self.pressure_polynomial, 0, r);
+        let c = horner(&self.pressure_exponential, 0, r2);
+        let q = r * r2 * c[0];
+        let qr = 3.0 * r2 * c[0] + 2.0 * r2 * r2 * c[1];
+        let qrr = 6.0 * r * c[0] + 14.0 * r * r2 * c[1] + 4.0 * r * r2 * r2 * c[2];
+        let p_res_rho = (2.0 * r * b[0] + r2 * b[1] + exp * (qr - 2.0 * gamma * r * q)) * 1e-3;
+        let p_res_rhorho = (2.0 * b[0]
+            + 4.0 * r * b[1]
+            + r2 * b[2]
+            + exp * (qrr - 4.0 * gamma * r * qr + (4.0 * gamma * gamma * r2 - 2.0 * gamma) * q))
+            * 1e-6;
+        let f_vvv = -(rho / (volume * volume)) * (2.0 * p_res_rho + rho * p_res_rhorho)
+            / (R * self.temperature);
+        if !f_vvv.is_finite() {
+            return Err(Error::InvalidInput("non-finite MBWR F_VVV"));
+        }
+        Ok(f_vvv)
     }
     pub fn residual_density(&self, rho: f64) -> Result<DensityHelmholtz> {
         if !rho.is_finite() || rho < 0. {
